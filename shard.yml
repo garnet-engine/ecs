@@ -9,9 +9,11 @@ authors:
 dependencies:
   # Threading primitives: Jobs, Pipeline, CommandQueue, ReleaseQueue.
   garnet-jobs:
-    path: ../jobs
+    github: garnet-engine/jobs
+    branch: main
   bisect:
     github: spider-gazelle/bisect
   # Only required by the opt-in `garnet-ecs/gameplay` helpers (tween easing).
   garnet-animation:
-    path: ../animation
+    github: garnet-engine/animation
+    branch: main
