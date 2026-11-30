@@ -5,7 +5,7 @@ class Garnet::Actions::Kill < Garnet::Actions::Instant
     super()
   end
 
-  def update(_delta_time)
+  def update(delta_time)
     @entity.kill!
   end
 end

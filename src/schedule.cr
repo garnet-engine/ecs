@@ -1,0 +1,422 @@
+module Garnet
+  # Frame orchestration for the simulation owner.
+  #
+  # Each frame runs `Startup` once (first frame only), then `Input`, zero or
+  # more `FixedUpdate` ticks, `Update`, `PostUpdate`, `Audio`, `PrepareRender`
+  # and `Render`. Equal-order systems run in registration order. Systems may
+  # create, destroy and reparent entities and add or remove components
+  # directly; only changes made while a query is iterating wait until that
+  # query finishes.
+  class Schedule
+    enum Phase
+      Input
+      FixedUpdate
+      Update
+      PrepareRender
+      Audio
+      # Runs once, before the first frame's `Input` phase.
+      Startup
+      # Runs after `Update`, for work that reacts to gameplay: transform
+      # propagation, camera follow, animation sampling.
+      PostUpdate
+      # Runs last. Renderer plugins extract and submit the frame here.
+      Render
+    end
+
+    # Order in which `#advance` dispatches phases (excluding fixed ticks and startup).
+    FRAME_ORDER = [Phase::Update, Phase::PostUpdate, Phase::Audio, Phase::PrepareRender, Phase::Render]
+
+    # Owner-thread handle for one scheduled system, observer or hook.
+    class Registration
+      # Returns the system's name, when one was given.
+      getter name : String?
+      # Disabled systems are skipped without being removed.
+      property? enabled = true
+
+      # :nodoc:
+      def initialize(@name : String? = nil, &@on_close : Registration -> Nil)
+      end
+
+      # Detaches the system immediately, including during a running phase.
+      # Repeated calls have no effect.
+      def close : Nil
+        callback, @on_close = @on_close, nil
+        callback.try &.call(self)
+      end
+
+      # Reports whether this system has been detached.
+      def closed? : Bool
+        @on_close.nil?
+      end
+    end
+
+    # The components and resources a system declared with `reads:` and
+    # `writes:` on `Schedule#add`.
+    #
+    # Declarations are optional. While a declaring system runs, queries,
+    # `World#par_query`, `World#get?`, `World#mut?` and `World#set` raise
+    # `World::Error` when they touch a component type the declaration leaves
+    # out, so declarations stay truthful. Resource types may be listed too;
+    # they are recorded but not checked.
+    #
+    # The schedule still runs systems one at a time. `#conflicts_with?` and
+    # `Schedule#batches` are the hook for a future executor that runs
+    # non-conflicting systems concurrently; undeclared systems conflict with
+    # everything, so they will always run alone.
+    struct Access
+      # Reports whether the system declared its access.
+      getter? declared : Bool
+      # Names of types the system only reads.
+      getter reads : Array(String)
+      # Names of types the system writes (and may read).
+      getter writes : Array(String)
+
+      @read_ids : Array(Int32)
+      @write_ids : Array(Int32)
+      @system : String?
+
+      # Returns the access of a system that declared nothing.
+      def self.undeclared : Access
+        new(false, [] of String, [] of String, [] of Int32, [] of Int32, nil)
+      end
+
+      # :nodoc:
+      def initialize(@declared, @reads, @writes, @read_ids, @write_ids, @system)
+      end
+
+      # Reports whether the system may read the type with dense id *id*.
+      def reads?(id : Int32) : Bool
+        !@declared || @read_ids.includes?(id) || @write_ids.includes?(id)
+      end
+
+      # Reports whether the system may write the type with dense id *id*.
+      def writes?(id : Int32) : Bool
+        !@declared || @write_ids.includes?(id)
+      end
+
+      # Reports whether two systems could interfere if run at the same time:
+      # either is undeclared, or one writes a type the other reads or writes.
+      def conflicts_with?(other : Access) : Bool
+        return true unless declared? && other.declared?
+        @write_ids.any? { |id| other.reads?(id) } || other.@write_ids.any? { |id| reads?(id) }
+      end
+
+      # :nodoc:
+      def check(id : Int32, name : String, write : Bool) : Nil
+        return unless @declared
+        system = @system ? "System #{@system.inspect}" : "This system"
+        if write
+          return if @write_ids.includes?(id)
+          raise World::Error.new("#{system} writes #{name} but its writes: declaration doesn't list it. Add #{name} to writes: on schedule.add")
+        else
+          return if @read_ids.includes?(id) || @write_ids.includes?(id)
+          raise World::Error.new("#{system} reads #{name} but neither reads: nor writes: lists it. Add #{name} to reads: on schedule.add")
+        end
+      end
+    end
+
+    # Describes one registered system for tools and diagnostics.
+    record SystemInfo, name : String?, phase : Phase, order : Int32, enabled : Bool, last_duration : Time::Span?,
+      access : Access = Access.undeclared
+
+    private class Entry
+      getter order : Int32
+      getter phase : Phase
+      getter run : Proc(World, Float32, Nil)
+      getter registration : Registration
+      getter run_if : Proc(World, Bool)?
+      getter access : Access
+      property last_tick : UInt64? = nil
+      property last_duration : Time::Span? = nil
+
+      def initialize(@phase, @order, @run, @registration, @run_if, @access)
+      end
+    end
+
+    # Duration in seconds supplied to each fixed update.
+    getter fixed_seconds : Float32
+    # Records each system's last duration when enabled. See `#systems`.
+    property? profiling = false
+    # Returns the number of completed `#advance` calls.
+    getter frame_count = 0_u64
+    # Fraction of a fixed step accumulated but not yet simulated, from 0 to 1.
+    # Use it to interpolate rendered positions between fixed ticks.
+    getter fixed_alpha = 0_f32
+    # The current frame's delta with the full `Float64` precision passed to
+    # `#advance`. Systems receive it rounded to `Float32`; clocks that
+    # accumulate time over long runs should read this instead.
+    getter frame_seconds = 0.0
+
+    @systems = Hash(Phase, Array(Entry)).new { |hash, phase| hash[phase] = [] of Entry }
+    @pending = [] of Entry
+    @elapsed = 0_f64
+    @advancing = false
+    @needs_pruning = false
+    @started = false
+
+    def initialize(@world : World, @fixed_seconds : Float32, @max_fixed_steps : Int32)
+      if !@fixed_seconds.finite? || @fixed_seconds <= 0 || @max_fixed_steps < 1
+        raise ArgumentError.new("Schedule requires a positive fixed step and catch-up limit")
+      end
+    end
+
+    # Registers a system for *phase*. Lower *order* values run first.
+    #
+    # *name* identifies the system in `#systems`, `#enable` and `#disable`.
+    # *run_if* skips the system when it returns false, and *in_state* runs it
+    # only while that enum state is active (see `World#add_state`).
+    #
+    # *reads* and *writes* optionally declare the component and resource types
+    # the system touches, as tuples: `reads: {Velocity}, writes: {Position}`.
+    # Writing implies reading. See `Access` for how declarations are checked.
+    #
+    # Registering while the schedule is advancing takes effect after the
+    # current phase. Close the returned registration to stop future calls.
+    def add(phase : Phase, order : Int32 = 0, *, name : String? = nil, run_if : Proc(World, Bool)? = nil, in_state : S = nil,
+            reads : R = nil, writes : W = nil, &block : World, Float32 ->) : Registration forall S, R, W
+      access = Schedule.access(name, reads, writes)
+      condition = run_if
+      {% unless S == Nil %}
+        state = in_state
+        states = @world.state(S)
+        check = ->(_world : World) { states.current == state }
+        condition = if previous = condition
+                      ->(world : World) { check.call(world) && previous.call(world) }
+                    else
+                      check
+                    end
+      {% end %}
+      registration = Registration.new(name) do |closed|
+        if @advancing
+          @needs_pruning = true
+        else
+          @systems.each_value { |entries| entries.reject! { |entry| entry.registration.same?(closed) } }
+        end
+        @pending.reject! { |entry| entry.registration.same?(closed) }
+      end
+      entry = Entry.new(phase, order, block, registration, condition, access)
+      if @advancing
+        @pending << entry
+      else
+        insert(entry)
+      end
+      @world.track_registration(registration)
+    end
+
+    # :nodoc:
+    # Validates `reads:`/`writes:` at compile time and builds an `Access`.
+    def self.access(name : String?, reads : R, writes : W) : Access forall R, W
+      {% begin %}
+        {% names = [] of String %}
+        {% for pair in [{"reads", R}, {"writes", W}] %}
+          {% label = pair[0]; list = pair[1] %}
+          {% unless list == Nil || list < Tuple %}
+            {% raise "schedule.add #{label.id}: takes a tuple of types, for example #{label.id}: {Position}, not #{list}" %}
+          {% end %}
+          {% unless list == Nil %}
+            {% for type in list.type_vars %}
+              {% unless type.stringify.ends_with?(".class") %}
+                {% raise "schedule.add #{label.id}: lists types, but got a #{type} value. Write #{label.id}: {SomeComponent}" %}
+              {% end %}
+              {% if type.instance < ::Garnet::Mut %}
+                {% raise "schedule.add #{label.id}: lists #{type.instance}. Declare the component itself: writes: {#{type.instance.type_vars[0]}}" %}
+              {% end %}
+              {% if names.includes?(type.instance.stringify) %}
+                {% raise "schedule.add lists #{type.instance} more than once across reads: and writes:. writes: already allows reading, so list it only there" %}
+              {% end %}
+              {% names << type.instance.stringify %}
+            {% end %}
+          {% end %}
+        {% end %}
+        {% if R == Nil && W == Nil %}
+          Access.undeclared
+        {% else %}
+          Access.new(true,
+            [{% unless R == Nil %}{% for type in R.type_vars %}{{type.instance}}.name, {% end %}{% end %}] of String,
+            [{% unless W == Nil %}{% for type in W.type_vars %}{{type.instance}}.name, {% end %}{% end %}] of String,
+            [{% unless R == Nil %}{% for type in R.type_vars %}ComponentId({{type.instance}}).id, {% end %}{% end %}] of Int32,
+            [{% unless W == Nil %}{% for type in W.type_vars %}ComponentId({{type.instance}}).id, {% end %}{% end %}] of Int32,
+            name)
+        {% end %}
+      {% end %}
+    end
+
+    # Groups *phase*'s enabled systems, in dispatch order, into runs of
+    # consecutive systems whose declared access doesn't conflict.
+    #
+    # The schedule doesn't use this: systems always run one at a time. It
+    # shows what a future concurrent executor could overlap, and undeclared
+    # systems always form a group of their own.
+    def batches(phase : Phase) : Array(Array(SystemInfo))
+      groups = [] of Array(SystemInfo)
+      systems.each do |info|
+        next unless info.phase == phase && info.enabled
+        current = groups.last?
+        if current && current.none? { |other| other.access.conflicts_with?(info.access) }
+          current << info
+        else
+          groups << [info]
+        end
+      end
+      groups
+    end
+
+    # Enables every system named *name*. Returns whether one was found.
+    def enable(name : String) : Bool
+      toggle(name, true)
+    end
+
+    # Disables every system named *name* without removing it. Returns whether one was found.
+    def disable(name : String) : Bool
+      toggle(name, false)
+    end
+
+    # Lists registered systems in dispatch order.
+    def systems : Array(SystemInfo)
+      result = [] of SystemInfo
+      ([Phase::Startup, Phase::Input, Phase::FixedUpdate] + FRAME_ORDER).each do |phase|
+        @systems[phase]?.try &.each do |entry|
+          next if entry.registration.closed?
+          result << SystemInfo.new(entry.registration.name, phase, entry.order, entry.registration.enabled?, entry.last_duration, entry.access)
+        end
+      end
+      result
+    end
+
+    # Runs one frame of *seconds* elapsed time: startup (first frame), state
+    # transitions, input, fixed updates, update, post-update, audio, render
+    # preparation and render.
+    #
+    # *seconds* must be finite and nonnegative. Fixed updates receive the
+    # configured step. Once the catch-up limit is reached, excess whole steps
+    # are dropped and the fractional remainder carries over.
+    def advance(seconds : Float32) : Nil
+      advance(seconds.to_f64)
+    end
+
+    # :ditto:
+    #
+    # The fixed-step accumulator keeps the full `Float64` precision of
+    # *seconds*; systems still receive `Float32` deltas.
+    def advance(seconds : Float64) : Nil
+      if !seconds.finite? || seconds < 0
+        raise ArgumentError.new("Frame delta must be nonnegative and finite")
+      end
+      raise World::Error.new("Schedule is already advancing") if @advancing
+      @advancing = true
+      begin
+        @world.begin_frame
+        unless @started
+          @started = true
+          dispatch(Phase::Startup, 0_f32)
+        end
+        @frame_seconds = seconds
+        delta = seconds.to_f32
+        dispatch(Phase::Input, delta)
+        @elapsed += seconds
+        ticks = 0
+        fixed = @systems[Phase::FixedUpdate]?.try { |entries| !entries.empty? } || false
+        if fixed
+          # Until the first fixed tick, keep every event for it.
+          @world.fixed_mark ||= 0_u64
+        else
+          @world.fixed_mark = nil
+        end
+        while @elapsed >= @fixed_seconds && ticks < @max_fixed_steps
+          # Events emitted after this point stay buffered until the next fixed tick.
+          @world.fixed_mark = @world.revision if fixed
+          dispatch(Phase::FixedUpdate, @fixed_seconds)
+          @elapsed -= @fixed_seconds
+          ticks += 1
+        end
+        # Drop excess whole ticks after hitting the cap, retaining the fraction
+        # so frame cadence can still converge to the configured fixed timestep.
+        @elapsed %= @fixed_seconds if ticks == @max_fixed_steps
+        @fixed_alpha = (@elapsed / @fixed_seconds).to_f32.clamp(0_f32, 1_f32)
+        FRAME_ORDER.each { |phase| dispatch(phase, delta) }
+        @frame_count += 1
+      ensure
+        @advancing = false
+        if @needs_pruning
+          @systems.each_value { |entries| entries.reject! { |entry| entry.registration.closed? } }
+          @needs_pruning = false
+        end
+        flush_pending
+      end
+    end
+
+    # Runs every system of *phase* once, outside a frame. Useful in tests.
+    def run(phase : Phase, seconds : Float32 = 0_f32) : Nil
+      raise World::Error.new("Schedule is already advancing") if @advancing
+      @advancing = true
+      begin
+        dispatch(phase, seconds)
+      ensure
+        @advancing = false
+        flush_pending
+      end
+    end
+
+    private def dispatch(phase : Phase, seconds : Float32) : Nil
+      if entries = @systems[phase]?
+        # Systems run outside any boundary: their structural changes apply
+        # immediately, and only query iteration defers them to its end.
+        begin
+          entries.each do |entry|
+            registration = entry.registration
+            next if registration.closed? || !registration.enabled?
+            if condition = entry.run_if
+              next unless condition.call(@world)
+            end
+            @world.change_baseline = entry.last_tick || 0_u64
+            # A future concurrent executor would run conflict-free `batches`
+            # here instead; see `Access`.
+            @world.access = entry.access if entry.access.declared?
+            begin
+              if profiling?
+                started = Time.instant
+                entry.run.call(@world, seconds)
+                entry.last_duration = Time.instant - started
+              else
+                entry.run.call(@world, seconds)
+              end
+            ensure
+              @world.access = nil
+              @world.change_baseline = nil
+              entry.last_tick = @world.revision
+            end
+          end
+        end
+      end
+      flush_pending
+    end
+
+    private def flush_pending : Nil
+      return if @pending.empty?
+      pending, @pending = @pending, [] of Entry
+      pending.each { |entry| insert(entry) unless entry.registration.closed? }
+    end
+
+    private def insert(entry : Entry) : Nil
+      entries = @systems[entry.phase]
+      index = entries.index { |existing| existing.order > entry.order } || entries.size
+      entries.insert(index, entry)
+    end
+
+    private def toggle(name : String, enabled : Bool) : Bool
+      found = false
+      @systems.each_value do |entries|
+        entries.each do |entry|
+          if entry.registration.name == name
+            entry.registration.enabled = enabled
+            found = true
+          end
+        end
+      end
+      found
+    end
+  end
+
+  # Shorthand for `Schedule::Registration`.
+  alias Registration = Schedule::Registration
+end

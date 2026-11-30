@@ -1,0 +1,129 @@
+module Garnet
+  # Writable view of one component on one entity.
+  #
+  # Field reads go straight to storage. Field assignments, including compound
+  # forms such as `position.x += 1`, write back immediately and mark the
+  # component changed. Other method calls run on a copy that is written back
+  # and marked changed when it differs. Use `Mut(T)` as a `World#query`
+  # parameter or obtain one with `Entity#mut`.
+  #
+  # A `Mut` is only valid until the next structural change of its world;
+  # don't keep one beyond the query or system that produced it.
+  struct Mut(T)
+    # :nodoc:
+    def initialize(@cell : World::ComponentStore(T)?, @offset : Int32, @world : World?, @entity : Entity)
+    end
+
+    # Returns a copy of the current component value.
+    def value : T
+      if cell = @cell
+        cell.value_at(@offset)
+      else
+        @entity[T]
+      end
+    end
+
+    # Replaces the component value and marks it changed.
+    def value=(replacement : T) : T
+      if cell = @cell
+        cell.replace_at(@offset, replacement, @world.not_nil!.mark_changed)
+      else
+        @entity << replacement
+      end
+      replacement
+    end
+
+    # :nodoc:
+    # Yields a pointer to the stored value for in-place method calls, then
+    # marks the value changed. Detached builders work on a copy written back.
+    def __in_place(& : Pointer(T) -> R) : R forall R
+      if cell = @cell
+        result = yield cell.pointer_at(@offset)
+        cell.touch(@offset, @world.not_nil!.mark_changed)
+        result
+      else
+        copy = value
+        result = yield pointerof(copy)
+        self.value = copy
+        result
+      end
+    end
+
+    # :nodoc:
+    # Yields a pointer to the stored value for reading without a copy.
+    def __peek(& : Pointer(T) -> R) : R forall R
+      if cell = @cell
+        yield cell.pointer_at(@offset)
+      else
+        copy = value
+        yield pointerof(copy)
+      end
+    end
+
+    # Returns the entity that owns this component.
+    def entity : Entity
+      @entity
+    end
+
+    # Replaces the named fields in place, like `Component#copy_with`, and
+    # marks the value changed once.
+    def set(**fields) : Nil
+      if cell = @cell
+        cell.pointer_at(@offset).value.__garnet_assign(**fields)
+        cell.touch(@offset, @world.not_nil!.mark_changed)
+      else
+        self.value = value.copy_with(**fields)
+      end
+    end
+
+    def ==(other : T) : Bool
+      value == other
+    end
+
+    def to_s(io : IO) : Nil
+      value.to_s(io)
+    end
+
+    def inspect(io : IO) : Nil
+      io << "Mut("
+      value.inspect(io)
+      io << ')'
+    end
+
+    macro method_missing(call)
+      {% if call.name.ends_with?("=") && call.args.size == 1 && !%w(== != === <= >= =~).includes?(call.name.stringify) %}
+        %argument = {{call.args[0]}}
+        if %cell = @cell
+          # Assign the one field in place: no copy of the whole component.
+          %cell.pointer_at(@offset).value.__garnet_assign({{call.name[0..-2].id}}: %argument)
+          %cell.touch(@offset, @world.not_nil!.mark_changed)
+        else
+          %copy = value
+          %copy.__garnet_assign({{call.name[0..-2].id}}: %argument)
+          self.value = %copy
+        end
+        %argument
+      {% elsif call.args.empty? && call.named_args.nil? && !call.block %}
+        \{% if T.instance_vars.any? { |ivar| ivar.name.stringify == {{call.name.stringify}} } %}
+          if %cell = @cell
+            %cell.pointer_at(@offset).value.{{call.name.id}}
+          else
+            value.{{call.name.id}}
+          end
+        \{% else %}
+          %before = value
+          %copy = %before
+          %result = %copy.{{call.name.id}}
+          self.value = %copy unless %copy == %before
+          %result
+        \{% end %}
+      {% else %}
+        %before = value
+        %copy = %before
+        %result = %copy.{{call}}
+        self.value = %copy unless %copy == %before
+        %result
+      {% end %}
+    end
+  end
+end

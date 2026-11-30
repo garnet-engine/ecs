@@ -6,7 +6,7 @@ abstract class Garnet::Actions::Instant < Garnet::Action
   def start
   end
 
-  abstract def update(_delta_time)
+  abstract def update(delta_time)
 
   def update_wrapped(delta_time)
     return if done?

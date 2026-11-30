@@ -1,11 +1,17 @@
 name: garnet-ecs
 description: Garnet engine entity component system framework, with actions
 version: 1.0.0
-crystal: 0.30.0
+crystal: ">= 1.19.1"
 license: MIT
 authors:
   - Stephen Belanger <admin@stephenbelanger.com>
 
 dependencies:
+  # Threading primitives: Jobs, Pipeline, CommandQueue, ReleaseQueue.
+  garnet-jobs:
+    path: ../jobs
   bisect:
     github: spider-gazelle/bisect
+  # Only required by the opt-in `garnet-ecs/gameplay` helpers (tween easing).
+  garnet-animation:
+    path: ../animation
