@@ -94,6 +94,18 @@ Store `entity.ref` (an `EntityHandle`) in components that point at other
 entities, and resolve it with `handle.resolve?(world)` or `handle.alive?(world)`;
 a destroyed entity's handle never resolves again, even if its slot is reused.
 
+### Reading a component when you need it
+
+`entity.component_ref(Health)` is a `ComponentRef`: a handle on one
+component for code that reads state when it needs it rather than being told,
+such as editor inspectors and UI controls bound to game values. `get?`
+reads it, `set` writes it back, and `revision` is the World revision of its
+last write. Every write through the World stamps a new one: `<<`,
+`World#set`, `Mut` fields and in-place calls, including inside
+`par_query`. So `changed_since?(seen)` is a cheap way to tell whether
+it changed since you last looked, with nothing added to the write path.
+`World#revision` is the latest revision issued.
+
 ### Structural changes in systems
 
 Systems can create, destroy and reparent entities and add or remove
