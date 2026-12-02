@@ -119,6 +119,25 @@ query: it returns a detached entity that is adopted when the query ends.
 `world.keep_order(Seat)` makes removals of that type keep insertion order, so
 queries driven by it visit entities in a stable order.
 
+### Turning entities off
+
+`entity.disable`, which adds `Garnet::Disabled`, turns an entity and its
+whole subtree off:
+- **Queries** (`query`, `first?`, `par_query`) skip it unless you pass
+  `include_disabled: true`.
+- **Node-local actions and systems** don't run on it.
+- **The scene** doesn't draw it.
+
+`entity.enable` turns it back on, though anything still under another
+disabled ancestor stays off. `entity.enabled?` and `world.enabled?(entity)`
+report the effective state.
+
+The World keeps a `DisabledInHierarchy` marker on every entity that is off,
+updating it as `Disabled` comes and goes and as entities move or are
+spawned. Use `on_add` and `on_remove` on that marker to react to entities
+turning off and on. Until something is disabled this costs a few hook
+calls per move and one nil check per query.
+
 ### Selectors
 
 A `Selector` picks entities out of a subtree by what they are: a `Name`
