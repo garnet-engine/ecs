@@ -147,6 +147,17 @@ module Garnet
     getter fixed_seconds : Float32
     # Records each system's last duration when enabled. See `#systems`.
     property? profiling = false
+    # Runs consecutive systems whose declared access doesn't conflict (see
+    # `#batches`) at once on the world's `Jobs` workers. Off by default.
+    #
+    # Systems of a batch run on several threads: they may query and write
+    # through `Mut` on what they declared, read resources and events, but
+    # structural changes, `World#set` and `World#emit` raise there. A system
+    # without `reads:`/`writes:` always runs alone, so put such work in one.
+    # Their `run_if` conditions are checked when the batch is gathered, and
+    # all their writes share one revision. Without worker threads
+    # (`Jobs.new(0)`), systems run one at a time as usual.
+    property? parallel = false
     # Returns the number of completed `#advance` calls.
     getter frame_count = 0_u64
     # Fraction of a fixed step accumulated but not yet simulated, from 0 to 1.
@@ -279,9 +290,8 @@ module Garnet
     # Groups *phase*'s enabled systems, in dispatch order, into runs of
     # consecutive systems whose declared access doesn't conflict.
     #
-    # The schedule doesn't use this: systems always run one at a time. It
-    # shows what a future concurrent executor could overlap, and undeclared
-    # systems always form a group of their own.
+    # With `#parallel?` and worker threads, each group runs at once.
+    # Undeclared systems always form a group of their own.
     def batches(phase : Phase) : Array(Array(SystemInfo))
       groups = [] of Array(SystemInfo)
       systems.each do |info|
@@ -395,37 +405,79 @@ module Garnet
     end
 
     private def dispatch(phase : Phase, seconds : Float32) : Nil
-      if @systems.has_key?(phase) && (entries = resolved(phase))
-        # Systems run outside any boundary: their structural changes apply
-        # immediately, and only query iteration defers them to its end.
-        begin
-          entries.each do |entry|
-            registration = entry.registration
-            next if registration.closed? || !registration.enabled?
-            if condition = entry.run_if
-              next unless condition.call(@world)
-            end
-            @world.change_baseline = entry.last_tick || 0_u64
-            # A future concurrent executor would run conflict-free `batches`
-            # here instead; see `Access`.
-            @world.access = entry.access if entry.access.declared?
-            begin
-              if profiling?
-                started = Time.instant
-                entry.run.call(@world, seconds)
-                entry.last_duration = Time.instant - started
-              else
-                entry.run.call(@world, seconds)
-              end
-            ensure
-              @world.access = nil
-              @world.change_baseline = nil
-              entry.last_tick = @world.revision
-            end
-          end
+      if @systems.has_key?(phase)
+        entries = resolved(phase)
+        if parallel? && @world.jobs.parallel?
+          dispatch_batches(entries, seconds)
+        else
+          # Systems run outside any boundary: their structural changes apply
+          # immediately, and only query iteration defers them to its end.
+          entries.each { |entry| run_entry(entry, seconds) if runnable?(entry) }
         end
       end
       flush_pending
+    end
+
+    # Whether *entry* is live, enabled and its `run_if` holds now.
+    private def runnable?(entry : Entry) : Bool
+      registration = entry.registration
+      return false if registration.closed? || !registration.enabled?
+      entry.run_if.try { |condition| return condition.call(@world) }
+      true
+    end
+
+    # Runs *entries* in conflict-free groups: a group of one as usual, a
+    # larger one at once through `World#run_concurrently`.
+    private def dispatch_batches(entries : Array(Entry), seconds : Float32) : Nil
+      group = [] of Entry
+      entries.each do |entry|
+        next unless runnable?(entry)
+        unless entry.access.declared? && group.all? { |other| other.access.declared? && !other.access.conflicts_with?(entry.access) }
+          run_group(group, seconds)
+          group = [] of Entry
+        end
+        group << entry
+        unless entry.access.declared?
+          run_group(group, seconds)
+          group = [] of Entry
+        end
+      end
+      run_group(group, seconds)
+    end
+
+    private def run_group(group : Array(Entry), seconds : Float32) : Nil
+      return if group.empty?
+      return run_entry(group.first, seconds) if group.size == 1
+      bodies = group.map do |entry|
+        body = -> do
+          started = Time.instant if profiling?
+          entry.run.call(@world, seconds)
+          started.try { |time| entry.last_duration = Time.instant - time }
+          nil
+        end
+        {entry.access, entry.last_tick || 0_u64, body}
+      end
+      revision = @world.run_concurrently(bodies)
+      group.each(&.last_tick=(revision))
+    end
+
+    # Runs one system on this thread, as the serial dispatch does.
+    private def run_entry(entry : Entry, seconds : Float32) : Nil
+      @world.change_baseline = entry.last_tick || 0_u64
+      @world.access = entry.access if entry.access.declared?
+      begin
+        if profiling?
+          started = Time.instant
+          entry.run.call(@world, seconds)
+          entry.last_duration = Time.instant - started
+        else
+          entry.run.call(@world, seconds)
+        end
+      ensure
+        @world.access = nil
+        @world.change_baseline = nil
+        entry.last_tick = @world.revision
+      end
     end
 
     private def flush_pending : Nil

@@ -364,6 +364,13 @@ module Garnet
     # Access declared by the running system, checked by queries and component
     # reads and writes. `nil` when the running system declared nothing.
     property access : Schedule::Access? = nil
+    # Whether systems of a parallel schedule batch are running (see `Schedule#parallel?`).
+    getter? running_concurrently = false
+    @batch_revision : UInt64? = nil
+    # The world, declared access and change baseline of the system this
+    # thread is running in a parallel batch.
+    @[ThreadLocal]
+    @@system_context : Tuple(UInt64, Schedule::Access?, UInt64?)? = nil
     # Revision stamped on every `Mut` write while a `#par_query` runs, or `nil`.
     @parallel_revision : UInt64? = nil
 
@@ -623,7 +630,7 @@ module Garnet
     # Yields buffered events of *type* that the running system has not seen.
     def events(type : T.class, & : T ->) : Nil forall T
       if queue = event_queue?(T)
-        queue.each_after(@change_baseline) { |event| yield event }
+        queue.each_after(current_baseline) { |event| yield event }
       end
     end
 
@@ -833,7 +840,7 @@ module Garnet
     #
     # Raises `Error` for an entity that does not belong to this world.
     def get?(entity : Entity, type : T.class) : T? forall T
-      check_access(T, false) if @access
+      check_access(T, false) if checks_access?
       return if entity.world.same?(self) && entity.dead?
       check_member(entity)
       store?(type).try &.get?(entity.handle.slot)
@@ -842,7 +849,7 @@ module Garnet
     # Returns a writable view of the component of *type* on *entity*, or `nil`.
     def mut?(entity : Entity, type : T.class) : Mut(T)? forall T
       check_serial("World#mut? and Entity#mut") { "They can reach any entity. Add Mut(#{T}) to the par_query types and write through the view it passes." }
-      check_access(T, true) if @access
+      check_access(T, true) if checks_access?
       return if entity.world.same?(self) && entity.dead?
       check_member(entity)
       if (store = store?(type)) && (offset = store.index(entity.handle.slot)) >= 0
@@ -861,7 +868,7 @@ module Garnet
     # Replacements are visible immediately. Inserting a new type defers during a query.
     def set(entity : Entity, component : T) : Nil forall T
       check_serial("World#set and Entity#<<") { "Add Mut(#{T}) to the par_query types and assign through it." }
-      check_access(T, true) if @access
+      check_access(T, true) if checks_access?
       check_member(entity)
       slot = entity.handle.slot
       current = store?(T)
@@ -968,12 +975,12 @@ module Garnet
         %disabled = include_disabled ? nil : store?(DisabledInHierarchy)
         {% for type, index in T %}
           {% component = type.instance < ::Garnet::Mut ? type.instance.type_vars[0] : type.instance %}
-          check_access({{component}}, {{type.instance < ::Garnet::Mut}}) if @access
+          check_access({{component}}, {{type.instance < ::Garnet::Mut}}) if checks_access?
           %store{index} = store?({{component}})
           return unless %store{index}
         {% end %}
         {% for type in H.type_vars + X.type_vars + C.type_vars %}
-          check_access({{type.instance}}, false) if @access
+          check_access({{type.instance}}, false) if checks_access?
         {% end %}
         {% for type, index in H.type_vars %}
           %has{index} = store?({{type.instance}})
@@ -992,7 +999,7 @@ module Garnet
             %driver = %store{index}.slots if %store{index}.slots.size < %driver.size
           {% end %}
         {% end %}
-        %baseline = @change_baseline
+        %baseline = current_baseline
         iterate do
           %count = %driver.size
           %position = 0
@@ -1057,7 +1064,7 @@ module Garnet
       {% begin %}
         {% for type, index in T %}
           {% component = type.instance < ::Garnet::Mut ? type.instance.type_vars[0] : type.instance %}
-          check_access({{component}}, {{type.instance < ::Garnet::Mut}}) if @access
+          check_access({{component}}, {{type.instance < ::Garnet::Mut}}) if checks_access?
           %store{index} = store?({{component}})
           return false unless %store{index}
           %offset{index} = %store{index}.index(slot)
@@ -1153,17 +1160,20 @@ module Garnet
         if @parallel_revision
           raise Error.new("World#par_query can't run inside another par_query block. Merge the work into one par_query, or run the second one after the first returns.")
         end
+        if @running_concurrently
+          raise Error.new("World#par_query can't run in a system of a parallel schedule batch, which already runs on several threads. Use World#query there.")
+        end
         if chunk_size && chunk_size < 1
           raise ArgumentError.new("World#par_query needs a positive chunk_size, got #{chunk_size}")
         end
         {% for type, index in T.type_vars %}
           {% component = type.instance < ::Garnet::Mut ? type.instance.type_vars[0] : type.instance %}
-          check_access({{component}}, {{type.instance < ::Garnet::Mut}}) if @access
+          check_access({{component}}, {{type.instance < ::Garnet::Mut}}) if checks_access?
           %store{index} = store?({{component}})
           return unless %store{index}
         {% end %}
         {% for type in H.type_vars + X.type_vars + C.type_vars %}
-          check_access({{type.instance}}, false) if @access
+          check_access({{type.instance}}, false) if checks_access?
         {% end %}
         {% for type, index in H.type_vars %}
           %has{index} = store?({{type.instance}})
@@ -1186,7 +1196,7 @@ module Garnet
         return if %count == 0
         %jobs = jobs
         %size = chunk_size || par_chunk_size(%jobs, %count)
-        %baseline = @change_baseline
+        %baseline = current_baseline
         %members = @members
         %disabled = include_disabled ? nil : store?(DisabledInHierarchy)
         @parallel_revision = next_revision
@@ -1240,10 +1250,68 @@ module Garnet
       if @parallel_revision
         raise Error.new("#{action} isn't allowed inside a World#par_query block, which runs on several threads at once. #{yield}")
       end
+      if @running_concurrently
+        raise Error.new("#{action} isn't allowed in a system of a parallel schedule batch, which runs on several threads " \
+                        "at once. Write through Mut, and make structural changes, set components or emit events in a " \
+                        "system without reads:/writes: declarations, which always runs alone.")
+      end
+    end
+
+    # Runs *systems* (each with its declared access, change baseline and
+    # body) at once on `#jobs` workers, as `Schedule` does for a batch of
+    # systems whose declared access doesn't conflict. Inside, queries and
+    # `Mut` writes work; structural changes, `#set` and `#emit` raise. All
+    # writes share one revision. Returns the revision after the batch.
+    def run_concurrently(systems : Array(Tuple(Schedule::Access, UInt64?, Proc(Nil)))) : UInt64
+      raise Error.new("Systems can't run concurrently while a query iterates") if @depth > 0 || @running_concurrently
+      @batch_revision = next_revision
+      @running_concurrently = true
+      begin
+        jobs.parallel_for(systems.size, chunk_size: 1) do |range, _chunk|
+          range.each do |index|
+            access, baseline, body = systems[index]
+            @@system_context = {@id, access, baseline}
+            begin
+              body.call
+            ensure
+              @@system_context = nil
+            end
+          end
+        end
+      ensure
+        @running_concurrently = false
+        @batch_revision = nil
+      end
+      @revision
+    end
+
+    # Whether the running system declared its access (see `Schedule::Access`).
+    private def checks_access? : Bool
+      !current_access.nil?
+    end
+
+    # The declared access of the running system: this thread's in a
+    # parallel batch, else the one `Schedule` set.
+    private def current_access : Schedule::Access?
+      if @running_concurrently && (context = @@system_context) && context[0] == @id
+        context[1]
+      else
+        @access
+      end
+    end
+
+    # :nodoc:
+    # The change baseline of the running system (see `#current_access`).
+    def current_baseline : UInt64?
+      if @running_concurrently && (context = @@system_context) && context[0] == @id
+        context[2]
+      else
+        @change_baseline
+      end
     end
 
     private def check_access(type : T.class, write : Bool) : Nil forall T
-      @access.try &.check(ComponentId(T).id, T.name, write)
+      current_access.try &.check(ComponentId(T).id, T.name, write)
     end
 
     # Reports whether structural writes can be applied immediately.
@@ -1266,7 +1334,13 @@ module Garnet
     # If the block raises, commands queued by that block are discarded. Value
     # replacements already made by `#set` remain visible.
     def boundary(&) : Nil
-      check_serial("World#query (and each_entity, find?, first?)", "Run that query before or after par_query, or list the components in the par_query itself.")
+      if @parallel_revision
+        raise Error.new("World#query (and each_entity, find?, first?) isn't allowed inside a World#par_query block, which runs on " \
+                        "several threads at once. Run that query before or after par_query, or list the components in the par_query itself.")
+      end
+      # Systems of a parallel batch can't make structural changes, so
+      # their queries need no deferral (and must not share the counters).
+      return yield if @running_concurrently
       start = @commands.size
       @depth += 1
       completed = false
@@ -1327,6 +1401,7 @@ module Garnet
     end
 
     private def iterate(&) : Nil
+      return boundary { yield } if @running_concurrently
       @iterating += 1
       begin
         boundary { yield }
@@ -1337,7 +1412,7 @@ module Garnet
 
     # :nodoc:
     def mark_changed : UInt64
-      @parallel_revision || next_revision
+      @parallel_revision || @batch_revision || next_revision
     end
 
     # :nodoc:
