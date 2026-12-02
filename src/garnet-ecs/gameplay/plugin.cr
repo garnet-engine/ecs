@@ -12,7 +12,7 @@ module Garnet
   # |---------------------------|---------------|-------|----------------------------------------|
   # | `gameplay.time`           | `Input`       | -1000 | Updates `GameTime` for the frame       |
   # | `gameplay.fixed`          | `FixedUpdate` | -1000 | Fixed-clock timers, scripts and tweens |
-  # | `gameplay.timers`         | `Update`      | -1000 | `after`/`every`, `Timer`, `Timers`, `Cooldown`, `Lifetime` |
+  # | `gameplay.timers`         | `Update`      | -1000 | `after`/`every`, `Timer`, `Timers`, `Cooldown`, `Lifetime`, `Expiry` |
   # | `gameplay.scripts`        | `Update`      | -900  | Scripts                                |
   # | `gameplay.tweens`         | `Update`      | -800  | Tweens                                 |
   #

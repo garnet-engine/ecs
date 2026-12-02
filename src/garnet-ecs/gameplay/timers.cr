@@ -315,8 +315,115 @@ module Garnet
     end
   end
 
+  # Emitted when an `Expiry` removes component *type* (its name) from *entity*.
+  record ComponentExpired, entity : Entity, type : String
+
+  # Removes components from its entity after a duration each: a timed
+  # action for state that should only last a while, such as a `Stunned`
+  # marker, an invulnerability window or a highlight. Each removal emits
+  # `ComponentExpired`. Add entries with `Entity#expire`:
+  #
+  # ```
+  # player << Stunned.new
+  # player.expire(Stunned, after: 2.seconds)
+  # player[Garnet::Expiry]?.try(&.progress(Stunned)) # 0.0 → 1.0, handy for fading
+  # ```
+  #
+  # Expiring the same component again restarts its countdown. The entry
+  # goes when the component is removed, by the expiry or otherwise, and the
+  # `Expiry` component goes with its last entry.
+  struct Expiry < Component
+    # :nodoc:
+    def install(world : World, entity : Entity)
+      Gameplay.install(world)
+      world.set(entity, self)
+    end
+
+    # :nodoc:
+    record Entry, type : String, duration : Float64, remaining : Float64, clock : Clock,
+      present : Proc(Entity, Bool), remove : Proc(Entity, Nil)
+
+    getter entries : Array(Entry)
+
+    def initialize(@entries = [] of Entry)
+    end
+
+    # Whether component *type* is set to expire.
+    def expires?(type : T.class) : Bool forall T
+      !entry(T.name).nil?
+    end
+
+    # Time left before component *type* is removed.
+    def remaining(type : T.class) : Time::Span? forall T
+      entry(T.name).try(&.remaining.seconds)
+    end
+
+    # Fraction of component *type*'s time used, from 0 to 1.
+    def progress(type : T.class) : Float64? forall T
+      progress(T.name)
+    end
+
+    # :ditto:
+    def progress(type : String) : Float64?
+      found = entry(type) || return
+      found.duration <= 0 ? 1.0 : 1.0 - (found.remaining / found.duration).clamp(0.0, 1.0)
+    end
+
+    # A copy with component *type* set to expire after *duration*.
+    def with(type : T.class, duration : Time::Span, clock : Clock) : self forall T
+      clock.check_automatic("Expiry")
+      seconds = Durations.seconds(duration, "Expiry")
+      present = ->(entity : Entity) { !entity[T]?.nil? }
+      remove = ->(entity : Entity) { entity.world.try(&.remove(entity, T)); nil }
+      kept = @entries.reject { |item| item.type == T.name }
+      Expiry.new(kept << Entry.new(T.name, seconds, seconds, clock, present, remove))
+    end
+
+    # Advances the entries on *clock* by *seconds*, removing what ran out.
+    # Returns the expiry left, or nil when none is.
+    protected def tick(world : World, entity : Entity, clock : Clock, seconds : Float64) : Expiry?
+      left = @entries.compact_map do |item|
+        next unless item.present.call(entity)
+        next item unless item.clock == clock
+        remaining = item.remaining - seconds
+        if remaining <= 0
+          item.remove.call(entity)
+          world.emit(ComponentExpired.new(entity, item.type))
+          nil
+        else
+          item.copy_with(remaining: remaining)
+        end
+      end
+      Expiry.new(left) unless left.empty?
+    end
+
+    private def entry(type : String) : Entry?
+      @entries.find { |item| item.type == type }
+    end
+  end
+
+  class Entity
+    # Removes this entity's *type* component after *after*, measured on
+    # *clock* (see `Expiry`). Restarts the countdown if it is already set.
+    def expire(type : T.class, *, after duration : Time::Span, clock : Clock = Clock::Frame) : Nil forall T
+      self << (self[Expiry]? || Expiry.new).with(type, duration, clock)
+    end
+  end
+
   # :nodoc:
   module TimerSystems
+    def self.run_expiry(world : World, clock : Clock, seconds : Float64) : Nil
+      expiring = [] of Tuple(Entity, Expiry)
+      world.query(Expiry) { |entity, expiry| expiring << {entity, expiry} }
+      expiring.each do |(entity, expiry)|
+        if left = expiry.tick(world, entity, clock, seconds)
+          world.set(entity, left) unless left.entries == expiry.entries
+        else
+          world.remove(entity, Expiry)
+        end
+      end
+    end
+
     def self.run(world : World, clock : Clock, seconds : Float64) : Nil
       world.query(Mut(Timer)) do |entity, cell|
         timer = cell.value
@@ -339,6 +446,7 @@ module Garnet
         cell.value = cooldown
         world.emit(CooldownReady.new(entity, cooldown.tag)) if ready
       end
+      run_expiry(world, clock, seconds)
       world.query(Mut(Lifetime)) do |entity, cell|
         lifetime = cell.value
         next unless lifetime.clock == clock

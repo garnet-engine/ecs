@@ -283,6 +283,19 @@ world.spawn(Spark.new, Garnet::Lifetime.new(400.milliseconds)) # destroyed after
 
 All three take `clock:`, and default to `:frame`.
 
+### Components that expire
+
+`entity.expire(Stunned, after: 2.seconds)` removes the entity's `Stunned`
+component once the time is up, and emits `ComponentExpired(entity, type)`.
+It works with any component, so state that should only last a while
+(a stun, an invulnerability window, a UI highlight) can just be a component
+with an expiry. Each component has its own countdown in the entity's
+`Expiry` component. `progress(Stunned)` runs from 0 to 1 for fading, and
+`remaining(Stunned)` gives the time left. Expiring a component again restarts
+its countdown. `clock:` defaults to `:frame`, while `:real` keeps counting when
+game time is paused. Removing the component some other way drops its entry,
+and `Expiry` goes when its last entry does.
+
 ### Several timers on one entity
 
 `Timer` is one component per entity. For several named countdowns use
