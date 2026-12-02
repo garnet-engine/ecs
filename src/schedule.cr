@@ -117,7 +117,8 @@ module Garnet
 
     # Describes one registered system for tools and diagnostics.
     record SystemInfo, name : String?, phase : Phase, order : Int32, enabled : Bool, last_duration : Time::Span?,
-      access : Access = Access.undeclared
+      access : Access = Access.undeclared, sets : Array(String) = [] of String, before : Array(String) = [] of String,
+      after : Array(String) = [] of String
 
     private class Entry
       getter order : Int32
@@ -126,10 +127,19 @@ module Garnet
       getter registration : Registration
       getter run_if : Proc(World, Bool)?
       getter access : Access
+      getter sets : Array(String)
+      getter before : Array(String)
+      getter after : Array(String)
+      getter serial : Int32
       property last_tick : UInt64? = nil
       property last_duration : Time::Span? = nil
 
-      def initialize(@phase, @order, @run, @registration, @run_if, @access)
+      def initialize(@phase, @order, @run, @registration, @run_if, @access, @sets, @before, @after, @serial)
+      end
+
+      # Whether *label* names this system or one of its sets.
+      def labelled?(label : String) : Bool
+        @registration.name == label || @sets.includes?(label)
       end
     end
 
@@ -149,6 +159,10 @@ module Garnet
 
     @systems = Hash(Phase, Array(Entry)).new { |hash, phase| hash[phase] = [] of Entry }
     @pending = [] of Entry
+    # Each phase's systems in dispatch order, once resolved; dropped when
+    # its systems change.
+    @resolved = {} of Phase => Array(Entry)
+    @serial = 0
     @elapsed = 0_f64
     @advancing = false
     @needs_pruning = false
@@ -163,6 +177,13 @@ module Garnet
     # Registers a system for *phase*. Lower *order* values run first.
     #
     # *name* identifies the system in `#systems`, `#enable` and `#disable`.
+    # *in_set* adds it to named sets. *before* and *after* name systems or
+    # sets it must run before or after within the same phase; they win
+    # over *order*, which then only breaks ties, followed by registration
+    # order. Names that match nothing are ignored, so a system can order
+    # itself against an optional plugin's. A cycle raises `World::Error`
+    # naming its systems when the phase is next resolved (when it runs, or
+    # by `#systems`).
     # *run_if* skips the system when it returns false, and *in_state* runs it
     # only while that enum state is active (see `World#add_state`).
     #
@@ -173,7 +194,9 @@ module Garnet
     # Registering while the schedule is advancing takes effect after the
     # current phase. Close the returned registration to stop future calls.
     def add(phase : Phase, order : Int32 = 0, *, name : String? = nil, run_if : Proc(World, Bool)? = nil, in_state : S = nil,
-            reads : R = nil, writes : W = nil, &block : World, Float32 ->) : Registration forall S, R, W
+            reads : R = nil, writes : W = nil, in_set : (String | Enumerable(String))? = nil,
+            before : (String | Enumerable(String))? = nil, after : (String | Enumerable(String))? = nil,
+            &block : World, Float32 ->) : Registration forall S, R, W
       access = Schedule.access(name, reads, writes)
       condition = run_if
       {% unless S == Nil %}
@@ -191,10 +214,13 @@ module Garnet
           @needs_pruning = true
         else
           @systems.each_value { |entries| entries.reject! { |entry| entry.registration.same?(closed) } }
+          @resolved.clear
         end
         @pending.reject! { |entry| entry.registration.same?(closed) }
       end
-      entry = Entry.new(phase, order, block, registration, condition, access)
+      @serial += 1
+      entry = Entry.new(phase, order, block, registration, condition, access, Schedule.names(in_set),
+        Schedule.names(before), Schedule.names(after), @serial)
       if @advancing
         @pending << entry
       else
@@ -241,6 +267,15 @@ module Garnet
       {% end %}
     end
 
+    # :nodoc:
+    def self.names(value : (String | Enumerable(String))?) : Array(String)
+      case value
+      in Nil                then [] of String
+      in String             then [value]
+      in Enumerable(String) then value.to_a
+      end
+    end
+
     # Groups *phase*'s enabled systems, in dispatch order, into runs of
     # consecutive systems whose declared access doesn't conflict.
     #
@@ -275,9 +310,10 @@ module Garnet
     def systems : Array(SystemInfo)
       result = [] of SystemInfo
       ([Phase::Startup, Phase::Input, Phase::FixedUpdate] + FRAME_ORDER).each do |phase|
-        @systems[phase]?.try &.each do |entry|
+        resolved(phase).each do |entry|
           next if entry.registration.closed?
-          result << SystemInfo.new(entry.registration.name, phase, entry.order, entry.registration.enabled?, entry.last_duration, entry.access)
+          result << SystemInfo.new(entry.registration.name, phase, entry.order, entry.registration.enabled?, entry.last_duration,
+            entry.access, entry.sets.dup, entry.before.dup, entry.after.dup)
         end
       end
       result
@@ -339,6 +375,7 @@ module Garnet
         @advancing = false
         if @needs_pruning
           @systems.each_value { |entries| entries.reject! { |entry| entry.registration.closed? } }
+          @resolved.clear
           @needs_pruning = false
         end
         flush_pending
@@ -358,7 +395,7 @@ module Garnet
     end
 
     private def dispatch(phase : Phase, seconds : Float32) : Nil
-      if entries = @systems[phase]?
+      if @systems.has_key?(phase) && (entries = resolved(phase))
         # Systems run outside any boundary: their structural changes apply
         # immediately, and only query iteration defers them to its end.
         begin
@@ -401,6 +438,62 @@ module Garnet
       entries = @systems[entry.phase]
       index = entries.index { |existing| existing.order > entry.order } || entries.size
       entries.insert(index, entry)
+      @resolved.delete(entry.phase)
+    end
+
+    # *phase*'s systems in dispatch order: a topological order of the
+    # `before`/`after` constraints, ties broken by `order` then
+    # registration. Raises `World::Error` naming the systems of a cycle.
+    private def resolved(phase : Phase) : Array(Entry)
+      if cached = @resolved[phase]?
+        return cached
+      end
+      entries = @systems[phase]?.try(&.reject(&.registration.closed?)) || [] of Entry
+      return @resolved[phase] = entries if entries.none? { |entry| !entry.before.empty? || !entry.after.empty? }
+      successors = Array.new(entries.size) { Set(Int32).new }
+      entries.each_with_index do |entry, from|
+        entries.each_with_index do |other, target|
+          next if from == target
+          successors[from] << target if entry.before.any? { |label| other.labelled?(label) }
+          successors[target] << from if entry.after.any? { |label| other.labelled?(label) }
+        end
+      end
+      incoming = Array.new(entries.size, 0)
+      successors.each { |targets| targets.each { |target| incoming[target] += 1 } }
+      ready = (0...entries.size).select { |index| incoming[index] == 0 }
+      order = [] of Entry
+      until ready.empty?
+        # Lowest `order`, then earliest registration, among the ready systems.
+        index = ready.min_by { |candidate| {entries[candidate].order, entries[candidate].serial} }
+        ready.delete(index)
+        order << entries[index]
+        successors[index].each do |target|
+          incoming[target] -= 1
+          ready << target if incoming[target] == 0
+        end
+      end
+      if order.size < entries.size
+        raise World::Error.new("Systems in #{phase} must run before and after each other: #{cycle(entries, successors, incoming)}. " \
+                               "Remove one of their before:/after: constraints")
+      end
+      @resolved[phase] = order
+    end
+
+    # One cycle among the systems left with incoming edges, as names.
+    private def cycle(entries : Array(Entry), successors : Array(Set(Int32)), incoming : Array(Int32)) : String
+      start = (0...entries.size).find! { |index| incoming[index] > 0 }
+      path = [start]
+      seen = {start => 0}
+      loop do
+        following = successors[path.last].find { |target| incoming[target] > 0 } || break
+        if at = seen[following]?
+          names = (path[at..] + [following]).map { |index| entries[index].registration.name || "unnamed system #{entries[index].serial}" }
+          return names.join(" → ")
+        end
+        seen[following] = path.size
+        path << following
+      end
+      entries[start].registration.name || "unnamed system"
     end
 
     private def toggle(name : String, enabled : Bool) : Bool
