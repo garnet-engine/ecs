@@ -372,6 +372,7 @@ module Garnet
     # *max_fixed_steps* limits the fixed steps performed in a schedule advance.
     def initialize(@fixed_seconds : Float32 = 1_f32 / 60_f32, @max_fixed_steps : Int32 = 8)
       schedule.add(:update, order: Int32::MIN, name: "garnet.entity_updates") { |world, seconds| world.advance_node_updates(seconds) }
+      track_disabled
     end
 
     # Unique identity of this world, shared by its `EntityHandle`s.
@@ -709,6 +710,7 @@ module Garnet
         {-depth, entity.handle.slot}
       end
       ordered.each do |entity|
+        next unless get?(entity, DisabledInHierarchy).nil?
         entity.advance_updates(seconds)
         track_updates(entity)
       end
@@ -950,7 +952,8 @@ module Garnet
     # *has* requires extra types without reading them, *without* excludes
     # entities holding any of its types, and *changed* keeps only entities whose
     # listed components changed since the running system last ran (all of them
-    # outside the schedule).
+    # outside the schedule). Disabled entities (see `Disabled`) are skipped
+    # unless *include_disabled* is true.
     #
     # ```
     # world.query(Mut(Position), Velocity, without: {Frozen}) do |entity, position, velocity|
@@ -960,8 +963,9 @@ module Garnet
     #
     # Iteration visits the smallest matching store. Structural changes from the
     # block defer until the outer mutation boundary closes.
-    def query(*types : *T, has : H = nil, without : X = nil, changed : C = nil, &) : Nil forall T, H, X, C
+    def query(*types : *T, has : H = nil, without : X = nil, changed : C = nil, include_disabled : Bool = false, &) : Nil forall T, H, X, C
       {% begin %}
+        %disabled = include_disabled ? nil : store?(DisabledInHierarchy)
         {% for type, index in T %}
           {% component = type.instance < ::Garnet::Mut ? type.instance.type_vars[0] : type.instance %}
           check_access({{component}}, {{type.instance < ::Garnet::Mut}}) if @access
@@ -1005,6 +1009,7 @@ module Garnet
             {% for type, index in X.type_vars %}
               next if (%excluded = %without{index}) && %excluded.index(%slot) >= 0
             {% end %}
+            next if (%off = %disabled) && %off.index(%slot) >= 0
             if %baseline
               {% for type, index in C.type_vars %}
                 %change_offset{index} = %changed{index}.index(%slot)
@@ -1066,8 +1071,8 @@ module Garnet
     end
 
     # Returns the first match of `#query` as a tuple of entity and components, or `nil`.
-    def first?(*types : *T, has : H = nil, without : X = nil, changed : C = nil) forall T, H, X, C
-      query(*types, has: has, without: without, changed: changed) { |*match| return match }
+    def first?(*types : *T, has : H = nil, without : X = nil, changed : C = nil, include_disabled : Bool = false) forall T, H, X, C
+      query(*types, has: has, without: without, changed: changed, include_disabled: include_disabled) { |*match| return match }
       nil
     end
 
@@ -1131,19 +1136,19 @@ module Garnet
     #
     # If the block raises, chunks that haven't started are skipped, writes
     # already made stay, and the first exception is re-raised here.
-    def par_query(*types, has = nil, without = nil, changed = nil, chunk_size : Int32? = nil, &)
+    def par_query(*types, has = nil, without = nil, changed = nil, chunk_size : Int32? = nil, include_disabled : Bool = false, &)
       {% raise "World#par_query takes 1 to 8 component types and a block with one parameter per type after the entity, for example: world.par_query(Garnet::Mut(Position), Velocity) { |entity, position, velocity| ... }" %}
     end
 
     {% for arity in 1..8 %}
       # :ditto:
       def par_query({% for i in 0...arity %}type{{i}} : T{{i}}.class, {% end %}*, has : H = nil, without : X = nil, changed : C = nil, chunk_size : Int32? = nil,
-                    &block : Entity{% for i in 0...arity %}, T{{i}}{% end %} -> Nil) : Nil forall {% for i in 0...arity %}T{{i}}, {% end %}H, X, C
-        run_par_query({ {% for i in 0...arity %}{% if i > 0 %}, {% end %}type{{i}}{% end %} }, has, without, changed, chunk_size, block)
+                    include_disabled : Bool = false, &block : Entity{% for i in 0...arity %}, T{{i}}{% end %} -> Nil) : Nil forall {% for i in 0...arity %}T{{i}}, {% end %}H, X, C
+        run_par_query({ {% for i in 0...arity %}{% if i > 0 %}, {% end %}type{{i}}{% end %} }, has, without, changed, chunk_size, include_disabled, block)
       end
     {% end %}
 
-    private def run_par_query(types : T, has : H, without : X, changed : C, chunk_size : Int32?, block : B) : Nil forall T, H, X, C, B
+    private def run_par_query(types : T, has : H, without : X, changed : C, chunk_size : Int32?, include_disabled : Bool, block : B) : Nil forall T, H, X, C, B
       {% begin %}
         if @parallel_revision
           raise Error.new("World#par_query can't run inside another par_query block. Merge the work into one par_query, or run the second one after the first returns.")
@@ -1183,6 +1188,7 @@ module Garnet
         %size = chunk_size || par_chunk_size(%jobs, %count)
         %baseline = @change_baseline
         %members = @members
+        %disabled = include_disabled ? nil : store?(DisabledInHierarchy)
         @parallel_revision = next_revision
         begin
           %jobs.parallel_for(%count, chunk_size: %size) do |%range, _chunk|
@@ -1201,6 +1207,7 @@ module Garnet
               {% for type, index in X.type_vars %}
                 next if (%excluded{index} = %without{index}) && %excluded{index}.index(%slot) >= 0
               {% end %}
+              next if (%off = %disabled) && %off.index(%slot) >= 0
               if %baseline
                 {% for type, index in C.type_vars %}
                   %change_offset{index} = %changed{index}.index(%slot)
