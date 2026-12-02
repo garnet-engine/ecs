@@ -246,6 +246,26 @@ systems the next time the phase is resolved, which happens when the phase
 runs or when you call `schedule.systems`. `schedule.systems` lists systems
 in the resolved order, with their sets and constraints.
 
+### Parallel systems
+
+`schedule.parallel = true` runs consecutive systems whose `reads:` and
+`writes:` don't conflict at the same time, on the world's `Jobs` workers
+(`schedule.batches(phase)` shows the groups). A system without
+declarations always runs alone.
+
+Systems in a parallel group follow `par_query`'s rules:
+- They may query and write through `Mut` on the types they declared, and
+  read resources and events.
+- Structural changes, `World#set`, `World#emit` and a nested `par_query`
+  raise. Put that work in an undeclared system.
+- Each system's declarations and `changed:` baseline are checked on its own
+  thread.
+- All of a group's writes share one revision, so the outcome doesn't depend
+  on thread timing.
+
+Worker threads exist only in `-Dpreview_mt` builds. Without them, or with
+`Jobs.new(0)`, systems run one at a time as usual.
+
 ### States
 
 ```crystal
