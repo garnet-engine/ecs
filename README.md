@@ -119,6 +119,42 @@ query: it returns a detached entity that is adopted when the query ends.
 `world.keep_order(Seat)` makes removals of that type keep insertion order, so
 queries driven by it visit entities in a stable order.
 
+### Selectors
+
+A `Selector` picks entities out of a subtree by what they are: a `Name`
+and component types they must have. `Garnet.selector` builds one from a
+CSS-style string at compile time:
+- `#boss` matches a `Name`;
+- `.Enemy` requires the `Enemy` component, resolved where it's used, so a
+  typo is a compile error;
+- `:stunned` is shorthand for `.Stunned`. The macro's second argument
+  gives a namespace for these states.
+
+```crystal
+arena.select(Garnet.selector(".Enemy:stunned")) { |enemy| show_stars(enemy) }
+```
+
+`select` (on an entity, or `world.select(root, selector)`) visits matches
+now, like a query over a subtree.
+
+A `SelectorTracker` follows matches over time. Give it a subtree and rules,
+each a selector with a value of your choosing. Each `update` reports which
+entities started or stopped matching which rules, and
+`tracker.matches(entity)` lists an entity's rules from least to most
+specific. Stylesheets in `garnet-ui` are built on it.
+
+```crystal
+tracker = Garnet::SelectorTracker(Effect).new(world, arena, [{Garnet.selector(".Enemy:stunned"), stars}])
+tracker.update { |change| change.entered? ? start(change) : stop(change) } # in a system, each tick
+```
+
+Trackers only cost something while they exist. A tracker registers
+`on_add` and `on_remove` hooks for the component types its selectors
+mention, plus an `on_reparent` hook, and those hooks only note which
+entities may have changed. Each update re-checks just those entities, and
+the subtrees of any that moved. Writes to component values and other
+component types cost nothing. Closing the tracker removes the hooks.
+
 ### Indexes
 
 `world.index(Pickup) { |pickup| pickup.cell }` returns an `Index` that finds
