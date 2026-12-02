@@ -339,6 +339,8 @@ module Garnet
     # Revision at the start of the latest fixed tick, or nil without fixed systems.
     property fixed_mark : UInt64? = nil
     @attaching = false
+    # Registered `#on_reparent` hooks; empty unless something registered one.
+    @reparented = [] of {Schedule::Registration, Proc(Entity, Nil)}
     @collect_requested = false
     @collect_unmap = false
     # Returns the revision of the world's recorded changes.
@@ -925,6 +927,14 @@ module Garnet
       track_registration(registration)
     end
 
+    # Calls *block* whenever *entity* moves to another parent: reparented,
+    # made a root, or adopted with its subtree. Close the registration to stop.
+    def on_reparent(&block : Entity ->) : Schedule::Registration
+      registration = Schedule::Registration.new { |closed| @reparented.reject! { |entry| entry[0].same?(closed) } }
+      @reparented << {registration, block}
+      track_registration(registration)
+    end
+
     # Calls *block* with the last value whenever a component of *type* is removed,
     # including when its entity is destroyed.
     def on_remove(type : T.class, &block : Entity, T ->) : Schedule::Registration forall T
@@ -1389,6 +1399,7 @@ module Garnet
       entity.change_parent(parent)
       @roots << entity unless parent
       @structure_revision = next_revision
+      @reparented.dup.each { |(registration, hook)| hook.call(entity) unless registration.closed? } unless @reparented.empty?
     end
 
     private def destroy_subtree(root : Entity)
