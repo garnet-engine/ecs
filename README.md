@@ -226,6 +226,26 @@ be listed with `schedule.systems`, and toggled with `enable` and `disable`.
 Set `schedule.profiling = true` to record each system's last duration.
 Systems registered during a frame start after the current phase.
 
+### Ordering systems
+
+Within a phase, `before:` and `after:` order a system relative to other
+systems or to sets, and `in_set:` adds it to named sets:
+
+```crystal
+schedule.add(:update, name: "move", in_set: "physics") { |w, dt| ... }
+schedule.add(:update, name: "collide", in_set: "physics", after: "move") { |w, dt| ... }
+schedule.add(:update, name: "camera_follow", after: "physics") { |w, dt| ... }
+schedule.add(:update, name: "read_input", before: "physics") { |w, dt| ... }
+```
+
+Constraints take precedence over `order`. Among the systems free to run
+next, the lowest `order` goes first, then the earliest registered. Names
+that match nothing are ignored, so a system can order itself against a
+plugin that may not be installed. A cycle raises `World::Error` naming its
+systems the next time the phase is resolved, which happens when the phase
+runs or when you call `schedule.systems`. `schedule.systems` lists systems
+in the resolved order, with their sets and constraints.
+
 ### States
 
 ```crystal
