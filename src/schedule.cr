@@ -25,6 +25,8 @@ module Garnet
 
     # Order in which `#advance` dispatches phases (excluding fixed ticks and startup).
     FRAME_ORDER = [Phase::Update, Phase::PostUpdate, Phase::Audio, Phase::PrepareRender, Phase::Render]
+    # Every phase in dispatch order, startup first.
+    ALL_ORDER = [Phase::Startup, Phase::Input, Phase::FixedUpdate] + FRAME_ORDER
 
     # Which frame delta a system receives when the world's `TimeScale`
     # resource scales time.
@@ -134,6 +136,11 @@ module Garnet
       access : Access = Access.undeclared, sets : Array(String) = [] of String, before : Array(String) = [] of String,
       after : Array(String) = [] of String
 
+    # One system's time in the latest frame, from `#each_frame_timing`.
+    # *runs* counts how often it ran (several times for fixed updates that
+    # caught up) and *duration* sums those runs.
+    record SystemTiming, name : String?, phase : Phase, duration : Time::Span, runs : Int32
+
     private class Entry
       getter order : Int32
       getter phase : Phase
@@ -148,8 +155,17 @@ module Garnet
       getter serial : Int32
       property last_tick : UInt64? = nil
       property last_duration : Time::Span? = nil
+      property frame_duration = Time::Span.zero
+      property frame_runs = 0
 
       def initialize(@phase, @order, @run, @registration, @run_if, @access, @sets, @before, @after, @serial, @delta)
+      end
+
+      # Records one profiled run that took *duration*.
+      def note_run(duration : Time::Span) : Nil
+        @last_duration = duration
+        @frame_duration += duration
+        @frame_runs += 1
       end
 
       # Whether this system receives the scaled frame delta.
@@ -351,10 +367,24 @@ module Garnet
       toggle(name, false)
     end
 
+    # Yields the time each system that ran in the latest frame took, in
+    # dispatch order, while `#profiling?` is on. Systems that didn't run are
+    # skipped. Doesn't allocate once the dispatch order is resolved, so
+    # profilers can call it every frame.
+    def each_frame_timing(& : SystemTiming ->) : Nil
+      ALL_ORDER.each do |phase|
+        next unless @systems.has_key?(phase)
+        resolved(phase).each do |entry|
+          next if entry.frame_runs == 0
+          yield SystemTiming.new(entry.registration.name, phase, entry.frame_duration, entry.frame_runs)
+        end
+      end
+    end
+
     # Lists registered systems in dispatch order.
     def systems : Array(SystemInfo)
       result = [] of SystemInfo
-      ([Phase::Startup, Phase::Input, Phase::FixedUpdate] + FRAME_ORDER).each do |phase|
+      ALL_ORDER.each do |phase|
         resolved(phase).each do |entry|
           next if entry.registration.closed?
           result << SystemInfo.new(entry.registration.name, phase, entry.order, entry.registration.enabled?, entry.last_duration,
@@ -393,6 +423,7 @@ module Garnet
       raise World::Error.new("Schedule is already advancing") if @advancing
       @advancing = true
       begin
+        reset_frame_timings
         @world.begin_frame
         unless @started
           @started = true
@@ -433,6 +464,16 @@ module Garnet
           @needs_pruning = false
         end
         flush_pending
+      end
+    end
+
+    private def reset_frame_timings : Nil
+      return unless profiling?
+      @systems.each_value do |entries|
+        entries.each do |entry|
+          entry.frame_duration = Time::Span.zero
+          entry.frame_runs = 0
+        end
       end
     end
 
@@ -508,7 +549,7 @@ module Garnet
         body = -> do
           started = Time.instant if profiling?
           entry.run.call(@world, delta)
-          started.try { |time| entry.last_duration = Time.instant - time }
+          started.try { |time| entry.note_run(Time.instant - time) }
           nil
         end
         {entry.access, entry.last_tick || 0_u64, body}
@@ -525,7 +566,7 @@ module Garnet
         if profiling?
           started = Time.instant
           entry.run.call(@world, seconds)
-          entry.last_duration = Time.instant - started
+          entry.note_run(Time.instant - started)
         else
           entry.run.call(@world, seconds)
         end
