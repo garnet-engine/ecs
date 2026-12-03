@@ -498,6 +498,9 @@ read when the delay ends, so delayed and sequenced tweens chain naturally;
 - The returned `Garnet::Tween` supports `close`, `paused = true`,
   `finished?`, `on_finish { }`, `id` and `tag`.
 - Completion emits `TweenFinished(id, entity, tag)`; closed tweens do not.
+  Ids come from the world's `Tweens` when a tween starts (a group's children
+  when the group starts), so the same simulation numbers its tweens the same
+  way in every world.
 - A tween closes itself when its entity is destroyed or loses the component.
   `entity.cancel_tweens(tag)` and `world.tweens.cancel(tag)` cancel in bulk.
 - When tweens write the same field, the most recently started one wins.
@@ -558,7 +561,8 @@ next frame.
 
 `entity.script { }` (or `world.script(owner: entity)`) closes the script when
 the entity is destroyed. The returned `Garnet::Script` supports `close`,
-`paused = true` and `finished?`; completion emits `ScriptFinished(id, tag)`.
+`paused = true` and `finished?`; completion emits `ScriptFinished(id, tag)`,
+with ids numbered per world as for tweens.
 A script that raises is closed and the error propagates out of the frame.
 
 Scripts are step lists rather than fibers. They need no stack per script, run
@@ -578,9 +582,9 @@ integration plans.
 
 Several worlds can run at once, each used by one thread at a time: for
 example simulated network peers stepped on `Jobs` workers (see
-`garnet-net`'s `PeerSession`). Nothing a world owns is shared, and the few
-process-wide tables (dense component type ids, tween and script ids) are
-safe to use from any thread.
+`garnet-net`'s `PeerSession`). Nothing a world owns is shared, and the one
+process-wide table (dense component type ids) is safe to use from any
+thread.
 
 ### Jobs
 

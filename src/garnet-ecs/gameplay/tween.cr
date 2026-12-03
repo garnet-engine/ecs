@@ -27,12 +27,12 @@ module Garnet
       Dead
     end
 
-    # Shared by every world, and safe to use from any thread, so worlds
-    # stepped on different threads never hand out the same id.
-    @@next_id = Atomic(UInt64).new(0_u64)
-
-    # Unique, increasing tween id; matches `TweenFinished#id`.
-    getter id : UInt64
+    # Tween id, matching `TweenFinished#id`. The world's `Tweens` assigns it
+    # when the tween first starts (for a group's children, when the group
+    # starts), so ids are unique and increasing within one world and the same
+    # simulation numbers its tweens the same way in every world. `0` until
+    # then.
+    getter id = 0_u64
     # Label copied into `TweenFinished#tag`.
     getter tag : String?
     # Clock that advances the tween when started on a world.
@@ -65,7 +65,10 @@ module Garnet
         @ease = Animation::Ease::Linear
         @curve = ease
       end
-      @id = @@next_id.add(1_u64, :relaxed) + 1_u64
+    end
+
+    # :nodoc:
+    def id=(@id : UInt64) : UInt64
     end
 
     # Stops the tween where it is, without emitting `TweenFinished`.
@@ -369,7 +372,8 @@ module Garnet
   # *repeat*, *yoyo* and *ease* act on the group playhead. Build one with
   # `World#tween_sequence` or `World#tween_parallel`.
   class TweenGroup < Tween
-    @children : Array(Tween)
+    # :nodoc:
+    getter children : Array(Tween)
     @offsets : Array(Float64)
     @last = -1.0
 
@@ -497,6 +501,7 @@ module Garnet
   # World resource that advances started tweens. Installed by `Gameplay`.
   class Tweens
     @lists = {[] of Tween, [] of Tween, [] of Tween}
+    @next_id = 0_u64
 
     # Number of tweens that are still running.
     def size : Int32
@@ -507,12 +512,22 @@ module Garnet
     # restarts it; starting a running one has no effect.
     def start(tween : Tween) : Tween
       tween.clock.check_automatic("Tweens")
+      assign_id(tween)
       tween.rewind if tween.done?
       unless tween.queued?
         tween.queued = true
         @lists[tween.clock.value] << tween
       end
       tween
+    end
+
+    # :nodoc:
+    # Gives *tween*, and a group's children before the group itself, the next
+    # ids of this world, unless it already has one.
+    def assign_id(tween : Tween) : Nil
+      return unless tween.id == 0
+      tween.as?(TweenGroup).try &.children.each { |child| assign_id(child) }
+      tween.id = @next_id += 1
     end
 
     # Closes every running tween targeting *entity*, or only those of *tag*.

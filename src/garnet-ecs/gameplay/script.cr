@@ -116,6 +116,7 @@ module Garnet
       end
 
       def start(world : World) : Nil
+        world.resource?(Tweens).try &.assign_id(@tween)
         @tween.rewind
       end
 
@@ -218,12 +219,10 @@ module Garnet
       end
     end
 
-    # Shared by every world, and safe to use from any thread, so worlds
-    # stepped on different threads never hand out the same id.
-    @@next_id = Atomic(UInt64).new(0_u64)
-
-    # Unique, increasing id; matches `ScriptFinished#id`.
-    getter id : UInt64
+    # Script id, matching `ScriptFinished#id`. The world's `Scripts` assigns
+    # it when the script starts, so ids are unique and increasing within one
+    # world. `0` until then.
+    getter id = 0_u64
     # Label copied into `ScriptFinished#tag`.
     getter tag : String?
     # Clock that advances the script.
@@ -238,7 +237,10 @@ module Garnet
 
     # :nodoc:
     def initialize(@root : Sequence, @clock : Clock, @owner : Entity?, @tag : String?)
-      @id = @@next_id.add(1_u64, :relaxed) + 1_u64
+    end
+
+    # :nodoc:
+    def id=(@id : UInt64) : UInt64
     end
 
     # Stops the script at its current step, without `ScriptFinished`.
@@ -393,6 +395,7 @@ module Garnet
   # World resource that advances running scripts. Installed by `Gameplay`.
   class Scripts
     @lists = {[] of Script, [] of Script, [] of Script}
+    @next_id = 0_u64
 
     # Number of scripts still running.
     def size : Int32
@@ -402,6 +405,7 @@ module Garnet
     # Starts *script* on its clock and returns it.
     def start(script : Script) : Script
       script.clock.check_automatic("Scripts")
+      script.id = @next_id += 1 if script.id == 0
       @lists[script.clock.value] << script
       script
     end
