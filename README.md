@@ -573,6 +573,12 @@ worker threads; without those flags they run inline with the same results
 and errors. See `docs/threading.md` for the research, benchmarks and
 integration plans.
 
+Several worlds can run at once, each used by one thread at a time: for
+example simulated network peers stepped on `Jobs` workers (see
+`garnet-net`'s `PeerSession`). Nothing a world owns is shared, and the few
+process-wide tables (dense component type ids, tween and script ids) are
+safe to use from any thread.
+
 ### Jobs
 
 `Garnet::Jobs` is the one shared, bounded worker pool. `world.jobs` returns

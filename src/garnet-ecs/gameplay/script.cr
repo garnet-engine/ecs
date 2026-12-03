@@ -218,7 +218,9 @@ module Garnet
       end
     end
 
-    @@next_id = 0_u64
+    # Shared by every world, and safe to use from any thread, so worlds
+    # stepped on different threads never hand out the same id.
+    @@next_id = Atomic(UInt64).new(0_u64)
 
     # Unique, increasing id; matches `ScriptFinished#id`.
     getter id : UInt64
@@ -236,7 +238,7 @@ module Garnet
 
     # :nodoc:
     def initialize(@root : Sequence, @clock : Clock, @owner : Entity?, @tag : String?)
-      @id = @@next_id += 1
+      @id = @@next_id.add(1_u64, :relaxed) + 1_u64
     end
 
     # Stops the script at its current step, without `ScriptFinished`.

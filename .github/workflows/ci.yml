@@ -34,6 +34,9 @@ jobs:
       - name: Run specs
         run: CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):src" crystal spec
 
+      - name: Run multi-world specs on worker threads
+        run: CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):src" crystal spec -Dpreview_mt -Dexecution_context spec/multi_world_threads_spec.cr
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 20
