@@ -80,22 +80,24 @@ describe "Several worlds on several threads" do
     end
   end
 
-  it "hands out unique tween and script ids across threads" do
+  it "numbers tweens and scripts per world, identically on every thread" do
     jobs = Garnet::Jobs.new(4)
     begin
-      tween_ids = Array(UInt64).new(400, 0_u64)
-      script_ids = Array(UInt64).new(400, 0_u64)
-      jobs.parallel_for(400, chunk_size: 10) do |range, _|
+      tween_ids = Array(Array(UInt64)).new(8) { [] of UInt64 }
+      script_ids = Array(Array(UInt64)).new(8) { [] of UInt64 }
+      jobs.parallel_for(8, chunk_size: 1) do |range, _|
         range.each do |index|
-          tween = Garnet::BlockTween.new(->(_amount : Float64) { nil }, nil, 1.second, Time::Span.zero, 0, false,
-            Garnet::Animation::Ease::Linear, Garnet::Clock::Frame, nil)
-          tween_ids[index] = tween.id
-          script = Garnet::Script.new(Garnet::Script::Sequence.new([] of Garnet::Script::Step), Garnet::Clock::Frame, nil, nil)
-          script_ids[index] = script.id
+          world = Garnet::World.new
+          50.times do
+            tween_ids[index] << world.tween(over: 1.second) { |_amount| }.id
+            script_ids[index] << world.script { |s| s.wait 1.second }.id
+          end
+          world.frame(1_f32 / 60_f32)
         end
       end
-      tween_ids.uniq.size.should eq(400)
-      script_ids.uniq.size.should eq(400)
+      expected = (1_u64..50_u64).to_a
+      tween_ids.each(&.should(eq(expected)))
+      script_ids.each(&.should(eq(expected)))
     ensure
       jobs.close
     end
