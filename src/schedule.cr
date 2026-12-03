@@ -26,6 +26,22 @@ module Garnet
     # Order in which `#advance` dispatches phases (excluding fixed ticks and startup).
     FRAME_ORDER = [Phase::Update, Phase::PostUpdate, Phase::Audio, Phase::PrepareRender, Phase::Render]
 
+    # Which frame delta a system receives when `#time_scale` scales time.
+    #
+    # By default, `Update` and `PostUpdate` systems receive the scaled delta,
+    # and `Input`, `Audio`, `PrepareRender` and `Render` systems receive the
+    # unscaled one. Pass `delta:` to `#add` to choose otherwise, for example
+    # `delta: :scaled` for a `PrepareRender` particle update or
+    # `delta: :unscaled` for an `Update` menu. `FixedUpdate` systems always
+    # receive the constant fixed step (see `#advance`), and `Startup` zero.
+    enum Delta
+      Scaled
+      Unscaled
+    end
+
+    # Slow motion, freezes and hit-stop for this schedule. See `TimeScale`.
+    getter time_scale = TimeScale.new
+
     # Owner-thread handle for one scheduled system, observer or hook.
     class Registration
       # Returns the system's name, when one was given.
@@ -123,6 +139,7 @@ module Garnet
     private class Entry
       getter order : Int32
       getter phase : Phase
+      getter delta : Delta?
       getter run : Proc(World, Float32, Nil)
       getter registration : Registration
       getter run_if : Proc(World, Bool)?
@@ -134,7 +151,16 @@ module Garnet
       property last_tick : UInt64? = nil
       property last_duration : Time::Span? = nil
 
-      def initialize(@phase, @order, @run, @registration, @run_if, @access, @sets, @before, @after, @serial)
+      def initialize(@phase, @order, @run, @registration, @run_if, @access, @sets, @before, @after, @serial, @delta)
+      end
+
+      # Whether this system receives the scaled frame delta.
+      def scaled? : Bool
+        if choice = @delta
+          choice.scaled?
+        else
+          @phase.update? || @phase.post_update?
+        end
       end
 
       # Whether *label* names this system or one of its sets.
@@ -167,6 +193,10 @@ module Garnet
     # `#advance`. Systems receive it rounded to `Float32`; clocks that
     # accumulate time over long runs should read this instead.
     getter frame_seconds = 0.0
+    # The current frame's delta after `#time_scale` scaled it (equal to
+    # `#frame_seconds` at the default scale). `Update` and `PostUpdate`
+    # systems receive it rounded to `Float32`.
+    getter scaled_frame_seconds = 0.0
 
     @systems = Hash(Phase, Array(Entry)).new { |hash, phase| hash[phase] = [] of Entry }
     @pending = [] of Entry
@@ -202,12 +232,19 @@ module Garnet
     # the system touches, as tuples: `reads: {Velocity}, writes: {Position}`.
     # Writing implies reading. See `Access` for how declarations are checked.
     #
+    # *delta* chooses whether the system receives the scaled or unscaled
+    # frame delta (see `Delta`); nil keeps the phase's default. It can't be
+    # set for `Startup` or `FixedUpdate`.
+    #
     # Registering while the schedule is advancing takes effect after the
     # current phase. Close the returned registration to stop future calls.
     def add(phase : Phase, order : Int32 = 0, *, name : String? = nil, run_if : Proc(World, Bool)? = nil, in_state : S = nil,
             reads : R = nil, writes : W = nil, in_set : (String | Enumerable(String))? = nil,
             before : (String | Enumerable(String))? = nil, after : (String | Enumerable(String))? = nil,
-            &block : World, Float32 ->) : Registration forall S, R, W
+            delta : Delta? = nil, &block : World, Float32 ->) : Registration forall S, R, W
+      if delta && (phase.startup? || phase.fixed_update?)
+        raise ArgumentError.new("delta: applies to frame phases, not #{phase}")
+      end
       access = Schedule.access(name, reads, writes)
       condition = run_if
       {% unless S == Nil %}
@@ -231,7 +268,7 @@ module Garnet
       end
       @serial += 1
       entry = Entry.new(phase, order, block, registration, condition, access, Schedule.names(in_set),
-        Schedule.names(before), Schedule.names(after), @serial)
+        Schedule.names(before), Schedule.names(after), @serial, delta)
       if @advancing
         @pending << entry
       else
@@ -336,6 +373,12 @@ module Garnet
     # *seconds* must be finite and nonnegative. Fixed updates receive the
     # configured step. Once the catch-up limit is reached, excess whole steps
     # are dropped and the fractional remainder carries over.
+    #
+    # `#time_scale` scales the frame. The scaled duration feeds the fixed-step
+    # accumulator: slow motion runs fewer fixed ticks per frame and a freeze
+    # runs none, while every tick still simulates exactly `#fixed_seconds`,
+    # so physics stays deterministic. `Update` and `PostUpdate` systems
+    # receive the scaled delta; other phases the unscaled one (see `Delta`).
     def advance(seconds : Float32) : Nil
       advance(seconds.to_f64)
     end
@@ -357,9 +400,11 @@ module Garnet
           dispatch(Phase::Startup, 0_f32)
         end
         @frame_seconds = seconds
+        scaled = @scaled_frame_seconds = time_scale.advance(seconds)
         delta = seconds.to_f32
-        dispatch(Phase::Input, delta)
-        @elapsed += seconds
+        scaled_delta = scaled.to_f32
+        dispatch(Phase::Input, delta, scaled_delta)
+        @elapsed += scaled
         ticks = 0
         fixed = @systems[Phase::FixedUpdate]?.try { |entries| !entries.empty? } || false
         if fixed
@@ -379,7 +424,7 @@ module Garnet
         # so frame cadence can still converge to the configured fixed timestep.
         @elapsed %= @fixed_seconds if ticks == @max_fixed_steps
         @fixed_alpha = (@elapsed / @fixed_seconds).to_f32.clamp(0_f32, 1_f32)
-        FRAME_ORDER.each { |phase| dispatch(phase, delta) }
+        FRAME_ORDER.each { |phase| dispatch(phase, delta, scaled_delta) }
         @frame_count += 1
       ensure
         @advancing = false
@@ -404,15 +449,17 @@ module Garnet
       end
     end
 
-    private def dispatch(phase : Phase, seconds : Float32) : Nil
+    # *scaled* is what systems that take the scaled delta receive; outside a
+    # frame, and for startup and fixed ticks, it equals *seconds*.
+    private def dispatch(phase : Phase, seconds : Float32, scaled : Float32 = seconds) : Nil
       if @systems.has_key?(phase)
         entries = resolved(phase)
         if parallel? && @world.jobs.parallel?
-          dispatch_batches(entries, seconds)
+          dispatch_batches(entries, seconds, scaled)
         else
           # Systems run outside any boundary: their structural changes apply
           # immediately, and only query iteration defers them to its end.
-          entries.each { |entry| run_entry(entry, seconds) if runnable?(entry) }
+          entries.each { |entry| run_entry(entry, entry.scaled? ? scaled : seconds) if runnable?(entry) }
         end
       end
       flush_pending
@@ -428,30 +475,31 @@ module Garnet
 
     # Runs *entries* in conflict-free groups: a group of one as usual, a
     # larger one at once through `World#run_concurrently`.
-    private def dispatch_batches(entries : Array(Entry), seconds : Float32) : Nil
+    private def dispatch_batches(entries : Array(Entry), seconds : Float32, scaled : Float32) : Nil
       group = [] of Entry
       entries.each do |entry|
         next unless runnable?(entry)
         unless entry.access.declared? && group.all? { |other| other.access.declared? && !other.access.conflicts_with?(entry.access) }
-          run_group(group, seconds)
+          run_group(group, seconds, scaled)
           group = [] of Entry
         end
         group << entry
         unless entry.access.declared?
-          run_group(group, seconds)
+          run_group(group, seconds, scaled)
           group = [] of Entry
         end
       end
-      run_group(group, seconds)
+      run_group(group, seconds, scaled)
     end
 
-    private def run_group(group : Array(Entry), seconds : Float32) : Nil
+    private def run_group(group : Array(Entry), seconds : Float32, scaled : Float32) : Nil
       return if group.empty?
-      return run_entry(group.first, seconds) if group.size == 1
+      return run_entry(group.first, group.first.scaled? ? scaled : seconds) if group.size == 1
       bodies = group.map do |entry|
+        delta = entry.scaled? ? scaled : seconds
         body = -> do
           started = Time.instant if profiling?
-          entry.run.call(@world, seconds)
+          entry.run.call(@world, delta)
           started.try { |time| entry.last_duration = Time.instant - time }
           nil
         end

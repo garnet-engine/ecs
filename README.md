@@ -226,6 +226,35 @@ be listed with `schedule.systems`, and toggled with `enable` and `disable`.
 Set `schedule.profiling = true` to record each system's last duration.
 Systems registered during a frame start after the current phase.
 
+### Time scale and hit-stop
+
+`world.time_scale` (the schedule's `TimeScale`) slows, freezes or hit-stops
+every system. Its effective scale is `scale` times the strongest active
+hit-stop, and each phase uses it like this:
+
+| Phase | Delta the system receives |
+|-------|---------------------------|
+| `Update`, `PostUpdate` | scaled: animation, flipbooks, movement, gameplay |
+| `FixedUpdate` | always `fixed_seconds`; scaled time decides how many ticks run, so slow motion runs fewer and a freeze none |
+| `Input`, `Audio`, `PrepareRender`, `Render` | unscaled: input, UI, rendering |
+
+```crystal
+world.time_scale.scale = 0.5                            # half speed
+world.time_scale.hit_stop(70.milliseconds)              # freeze for 70 ms of real time
+world.time_scale.hit_stop(200.milliseconds, scale: 0.3) # slow to 30 %
+world.time_scale.effective_scale                        # scale × strongest hit-stop
+```
+
+Hit-stops count down in unscaled time and start on the next frame.
+Overlapping requests don't add up: the lowest scale wins while it lasts, and
+each expires on its own. A frame that a hit-stop ends partway through is
+scaled in proportion, so a 70 ms freeze lasts 70 ms at any frame rate.
+
+Pass `delta: :scaled` or `delta: :unscaled` to `schedule.add` to override the
+phase default, for example for a `PrepareRender` particle update that should
+slow down, or an `Update` menu that shouldn't. `schedule.frame_seconds` and
+`schedule.scaled_frame_seconds` report both durations of the current frame.
+
 ### Ordering systems
 
 Within a phase, `before:` and `after:` order a system relative to other
@@ -336,6 +365,12 @@ world.game_time.pause        # stops them; :real keeps running
 world.game_time.resume
 world.game_time.elapsed      # scaled Time::Span; also real_elapsed, fixed_elapsed, delta
 ```
+
+`GameTime#scale` and `#pause` only reach gameplay clocks. They sit on top of
+`world.time_scale` (see [Time scale and hit-stop](#time-scale-and-hit-stop)),
+which scales every system: `:frame` time is scaled by both, `:fixed` ticks
+run at the world scale's rate and advance by the game scale, and `:real`
+ignores both.
 
 The plugin's systems are `gameplay.time` (`Input`), `gameplay.fixed`
 (`FixedUpdate`), and `gameplay.timers`, `gameplay.scripts` and

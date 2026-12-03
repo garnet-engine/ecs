@@ -352,6 +352,13 @@ module Garnet
     getter structure_revision = 0_u64
     # Returns the schedule used to advance this world.
     getter schedule : Schedule { Schedule.new(self, @fixed_seconds, @max_fixed_steps) }
+
+    # The schedule's `TimeScale`: slow motion, freezes and hit-stop for every
+    # system.
+    def time_scale : TimeScale
+      schedule.time_scale
+    end
+
     # The loop that `#run` hands control to. Host plugins install one.
     property driver : Driver?
     # Reports whether `#exit` has been requested.
