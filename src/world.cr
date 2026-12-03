@@ -23,26 +23,42 @@ module Garnet
   # :nodoc:
   # Maps Crystal's sparse per-type ids to dense indices, so per-world component,
   # resource and event tables stay small arrays indexed in O(1).
+  #
+  # Several worlds may run on different threads (for example simulated
+  # network peers stepped on `Jobs` workers), so the table is safe to use
+  # from any thread: readers load a published, never-mutated array, and a
+  # new type copies the table under a lock and publishes the copy.
   module ComponentTypes
-    @@dense = [] of Int32
+    @@dense = Atomic(Array(Int32)).new([] of Int32)
     @@next = 0
+    @@lock = Thread::Mutex.new
 
     @[AlwaysInline]
     def self.dense(type_id : Int32) : Int32
-      if type_id < @@dense.size
-        id = @@dense.unsafe_fetch(type_id)
+      table = @@dense.get(:acquire)
+      if type_id < table.size
+        id = table.unsafe_fetch(type_id)
         return id if id >= 0
       end
       assign(type_id)
     end
 
     private def self.assign(type_id : Int32) : Int32
-      while @@dense.size <= type_id
-        @@dense << -1
+      @@lock.synchronize do
+        table = @@dense.get(:acquire)
+        if type_id < table.size
+          id = table.unsafe_fetch(type_id)
+          return id if id >= 0
+        end
+        grown = Array(Int32).new(::Math.max(type_id + 1, table.size)) do |index|
+          index < table.size ? table.unsafe_fetch(index) : -1
+        end
+        id = @@next
+        @@next += 1
+        grown[type_id] = id
+        @@dense.set(grown, :release)
+        id
       end
-      id = @@next
-      @@next += 1
-      @@dense[type_id] = id
     end
   end
 
