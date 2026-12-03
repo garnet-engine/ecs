@@ -33,3 +33,22 @@ jobs:
 
       - name: Run specs
         run: CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):src" crystal spec
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.19.1
+
+      - name: Install shards
+        run: shards install
+
+      - name: Run specs
+        run: CRYSTAL_PATH="$(crystal env CRYSTAL_PATH);src" crystal spec
