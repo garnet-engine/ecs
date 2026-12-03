@@ -224,6 +224,9 @@ step carried into the next frame, for interpolation.
 `schedule.add` accepts `name:`, `run_if:` and `in_state:`. Named systems can
 be listed with `schedule.systems`, and toggled with `enable` and `disable`.
 Set `schedule.profiling = true` to record each system's last duration.
+`schedule.each_frame_timing { |timing| }` then yields each system's summed
+time and run count for the latest frame (fixed updates may run several
+times), without allocating, for profilers that sample every frame.
 Systems registered during a frame start after the current phase.
 
 ### Time scale and hit-stop

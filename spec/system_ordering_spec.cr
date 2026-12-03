@@ -55,3 +55,49 @@ describe "system ordering" do
     message.should contain("a → b → c → a")
   end
 end
+
+struct FrameTimingMarker < Garnet::Component
+end
+
+describe "Schedule#each_frame_timing" do
+  it "sums each system's runs within the latest frame while profiling" do
+    world = Garnet::World.new(fixed_seconds: 0.125_f32)
+    world.schedule.add(:fixed_update, name: "physics") { |_, _| sleep 1.millisecond }
+    world.schedule.add(:update, name: "ai") { |_, _| }
+    world.frame(0.375_f32)
+    timings = [] of Garnet::Schedule::SystemTiming
+    mine = {"physics", "ai"}
+    world.schedule.each_frame_timing { |timing| timings << timing if mine.includes?(timing.name) }
+    timings.should be_empty
+
+    world.schedule.profiling = true
+    world.frame(0.375_f32)
+    world.schedule.each_frame_timing { |timing| timings << timing if mine.includes?(timing.name) }
+    timings.map { |timing| {timing.name, timing.phase, timing.runs} }.should eq([
+      {"physics", Garnet::Schedule::Phase::FixedUpdate, 3},
+      {"ai", Garnet::Schedule::Phase::Update, 1},
+    ])
+    timings.first.duration.should be >= 3.milliseconds
+
+    # The next frame starts from zero; a system that doesn't run is skipped.
+    timings.clear
+    world.frame(0.01_f32)
+    world.schedule.each_frame_timing { |timing| timings << timing if mine.includes?(timing.name) }
+    timings.map(&.name).should eq(["ai"])
+  end
+
+  it "times systems run in parallel batches" do
+    world = Garnet::World.new
+    world.jobs = Garnet::Jobs.new(2)
+    world.schedule.parallel = true
+    world.schedule.profiling = true
+    world.schedule.add(:update, name: "a", reads: {FrameTimingMarker}) { |_, _| }
+    world.schedule.add(:update, name: "b", reads: {FrameTimingMarker}) { |_, _| }
+    world.frame(0.016_f32)
+    names = [] of String?
+    world.schedule.each_frame_timing { |timing| names << timing.name if {"a", "b"}.includes?(timing.name) }
+    names.should eq(["a", "b"])
+  ensure
+    world.try &.jobs.close
+  end
+end
