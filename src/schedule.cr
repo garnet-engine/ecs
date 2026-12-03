@@ -423,7 +423,7 @@ module Garnet
       raise World::Error.new("Schedule is already advancing") if @advancing
       @advancing = true
       begin
-        reset_frame_timings if profiling?
+        reset_frame_timings
         @world.begin_frame
         unless @started
           @started = true
@@ -468,6 +468,7 @@ module Garnet
     end
 
     private def reset_frame_timings : Nil
+      return unless profiling?
       @systems.each_value do |entries|
         entries.each do |entry|
           entry.frame_duration = Time::Span.zero
