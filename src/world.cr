@@ -353,10 +353,10 @@ module Garnet
     # Returns the schedule used to advance this world.
     getter schedule : Schedule { Schedule.new(self, @fixed_seconds, @max_fixed_steps) }
 
-    # The schedule's `TimeScale`: slow motion, freezes and hit-stop for every
-    # system.
+    # The world's `TimeScale` resource (slow motion, freezes and hit-stop for
+    # every system), adding one at the default scale if absent.
     def time_scale : TimeScale
-      schedule.time_scale
+      resource(TimeScale) { TimeScale.new }
     end
 
     # The loop that `#run` hands control to. Host plugins install one.

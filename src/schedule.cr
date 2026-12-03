@@ -26,7 +26,8 @@ module Garnet
     # Order in which `#advance` dispatches phases (excluding fixed ticks and startup).
     FRAME_ORDER = [Phase::Update, Phase::PostUpdate, Phase::Audio, Phase::PrepareRender, Phase::Render]
 
-    # Which frame delta a system receives when `#time_scale` scales time.
+    # Which frame delta a system receives when the world's `TimeScale`
+    # resource scales time.
     #
     # By default, `Update` and `PostUpdate` systems receive the scaled delta,
     # and `Input`, `Audio`, `PrepareRender` and `Render` systems receive the
@@ -38,9 +39,6 @@ module Garnet
       Scaled
       Unscaled
     end
-
-    # Slow motion, freezes and hit-stop for this schedule. See `TimeScale`.
-    getter time_scale = TimeScale.new
 
     # Owner-thread handle for one scheduled system, observer or hook.
     class Registration
@@ -193,9 +191,9 @@ module Garnet
     # `#advance`. Systems receive it rounded to `Float32`; clocks that
     # accumulate time over long runs should read this instead.
     getter frame_seconds = 0.0
-    # The current frame's delta after `#time_scale` scaled it (equal to
-    # `#frame_seconds` at the default scale). `Update` and `PostUpdate`
-    # systems receive it rounded to `Float32`.
+    # The current frame's delta after the world's `TimeScale` resource scaled
+    # it (equal to `#frame_seconds` without one, or at the default scale).
+    # `Update` and `PostUpdate` systems receive it rounded to `Float32`.
     getter scaled_frame_seconds = 0.0
 
     @systems = Hash(Phase, Array(Entry)).new { |hash, phase| hash[phase] = [] of Entry }
@@ -374,11 +372,12 @@ module Garnet
     # configured step. Once the catch-up limit is reached, excess whole steps
     # are dropped and the fractional remainder carries over.
     #
-    # `#time_scale` scales the frame. The scaled duration feeds the fixed-step
-    # accumulator: slow motion runs fewer fixed ticks per frame and a freeze
-    # runs none, while every tick still simulates exactly `#fixed_seconds`,
-    # so physics stays deterministic. `Update` and `PostUpdate` systems
-    # receive the scaled delta; other phases the unscaled one (see `Delta`).
+    # The world's `TimeScale` resource, when present, scales the frame. The
+    # scaled duration feeds the fixed-step accumulator: slow motion runs
+    # fewer fixed ticks per frame and a freeze runs none, while every tick
+    # still simulates exactly `#fixed_seconds`, so physics stays
+    # deterministic. `Update` and `PostUpdate` systems receive the scaled
+    # delta; other phases the unscaled one (see `Delta`).
     def advance(seconds : Float32) : Nil
       advance(seconds.to_f64)
     end
@@ -400,7 +399,7 @@ module Garnet
           dispatch(Phase::Startup, 0_f32)
         end
         @frame_seconds = seconds
-        scaled = @scaled_frame_seconds = time_scale.advance(seconds)
+        scaled = @scaled_frame_seconds = scale_frame(seconds)
         delta = seconds.to_f32
         scaled_delta = scaled.to_f32
         dispatch(Phase::Input, delta, scaled_delta)
@@ -434,6 +433,15 @@ module Garnet
           @needs_pruning = false
         end
         flush_pending
+      end
+    end
+
+    # *seconds* after the world's `TimeScale` resource, if any, scaled it.
+    private def scale_frame(seconds : Float64) : Float64
+      if time_scale = @world.resource?(TimeScale)
+        time_scale.advance(seconds)
+      else
+        seconds
       end
     end
 

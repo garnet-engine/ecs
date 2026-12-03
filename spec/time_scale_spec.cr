@@ -28,7 +28,7 @@ describe Garnet::TimeScale do
   it "scales Update and PostUpdate, keeps other phases unscaled and drives fixed ticks with scaled time" do
     world = Garnet::World.new(fixed_seconds: 0.25_f32)
     world.time_scale.scale = 0.5
-    world.time_scale.should be(world.schedule.time_scale)
+    world.time_scale.should be(world.resource(Garnet::TimeScale))
     seen = record_deltas(world)
     world.driver = Garnet::HeadlessDriver.new(frames: 4)
     world.run
@@ -115,5 +115,23 @@ describe Garnet::TimeScale do
     time.effective_scale.should eq(1.0)
     expect_raises(ArgumentError, /frame phases/) { world.schedule.add(:fixed_update, delta: :scaled) { } }
     expect_raises(ArgumentError, /frame phases/) { world.schedule.add(:startup, delta: :unscaled) { } }
+  end
+
+  it "belongs to one World, and the schedule runs unscaled without it" do
+    slow = Garnet::World.new
+    normal = Garnet::World.new
+    normal.resource?(Garnet::TimeScale).should be_nil
+    slow.time_scale.scale = 0.25
+    slow.time_scale.hit_stop(1.second)
+    normal.frame(0.1)
+    normal.schedule.scaled_frame_seconds.should eq(0.1)
+    normal.resource?(Garnet::TimeScale).should be_nil
+    slow.frame(0.1)
+    slow.schedule.scaled_frame_seconds.should eq(0.0)
+    normal.time_scale.should_not be(slow.time_scale)
+    normal.time_scale.effective_scale.should eq(1.0)
+    slow.remove_resource(Garnet::TimeScale)
+    slow.frame(0.1)
+    slow.schedule.scaled_frame_seconds.should eq(0.1)
   end
 end
