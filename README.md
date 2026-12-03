@@ -228,8 +228,10 @@ Systems registered during a frame start after the current phase.
 
 ### Time scale and hit-stop
 
-`world.time_scale` (the schedule's `TimeScale`) slows, freezes or hit-stops
-every system. Its effective scale is `scale` times the strongest active
+`world.time_scale` (the world's `TimeScale` resource, added on first use)
+slows, freezes or hit-stops every system. Each World has its own, so several
+headless Worlds in one process never share a scale; without the resource the
+schedule runs unscaled. Its effective scale is `scale` times the strongest active
 hit-stop, and each phase uses it like this:
 
 | Phase | Delta the system receives |

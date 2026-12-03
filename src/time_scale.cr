@@ -1,6 +1,8 @@
 module Garnet
   # The world's time scale: slow motion, freezes and hit-stop for every
-  # system, owned by the `Schedule` (`World#time_scale`).
+  # system. It is a World resource: `World#time_scale` adds one on first use,
+  # and each World has its own, so headless Worlds in one process never share
+  # a scale. Without the resource the schedule runs unscaled.
   #
   # The effective scale is `#scale` times the strongest active hit-stop. The
   # schedule applies it to each whole frame:
