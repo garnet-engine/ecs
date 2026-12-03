@@ -2,12 +2,14 @@ module Garnet
   # Selects which world clock advances a timer, tween or script.
   #
   # - `Frame` advances in the `Update` phase by the frame delta scaled by
-  #   `GameTime#scale`. Use it for most gameplay and presentation.
+  #   `World#time_scale` and `GameTime#scale`. Use it for most gameplay and
+  #   presentation.
   # - `Fixed` advances in the `FixedUpdate` phase by the fixed step scaled by
-  #   `GameTime#scale`. Use it for simulation that must stay in lockstep with
-  #   physics.
-  # - `Real` advances in the `Update` phase by the unscaled frame delta. Use it
-  #   for menus and UI that keep animating while the game is paused.
+  #   `GameTime#scale`. `World#time_scale` changes how many fixed ticks run.
+  #   Use it for simulation that must stay in lockstep with physics.
+  # - `Real` advances in the `Update` phase by the unscaled frame delta,
+  #   ignoring both scales. Use it for menus and UI that keep animating while
+  #   the game is paused or hit-stopped.
   # - `Manual` never advances on its own. The system that owns the component
   #   calls `tick` with whatever time it chooses, for example only while an
   #   AI is hunting. Only `Timer`, `Timers`, `Cooldown` and `Lifetime` accept
@@ -28,6 +30,10 @@ module Garnet
   #
   # Set `#scale` for slow motion or pausing; `Clock::Frame` and `Clock::Fixed`
   # timers, tweens and scripts advance by scaled time, `Clock::Real` ones do not.
+  #
+  # This scale only reaches gameplay clocks. `World#time_scale` (a
+  # `TimeScale`) scales every system and owns hit-stop; `Clock::Frame` time
+  # is scaled by both.
   #
   # ```
   # world.game_time.scale = 0.25 # bullet time
@@ -94,7 +100,7 @@ module Garnet
       @delta.seconds
     end
 
-    # Unscaled duration of the current frame.
+    # Duration of the current frame, unscaled by either scale.
     def real_delta : Time::Span
       @real_delta.seconds
     end
@@ -102,17 +108,19 @@ module Garnet
     # Returns the last delta, in seconds, of *clock*.
     def delta_seconds(clock : Clock = Clock::Frame) : Float64
       case clock
-      in .frame? then @delta
-      in .real?  then @real_delta
+      in .frame?  then @delta
+      in .real?   then @real_delta
       in .fixed?  then @fixed_delta
       in .manual? then 0.0
       end
     end
 
     # :nodoc:
-    def begin_frame(seconds : Float64) : Nil
+    # *seconds* is the unscaled frame delta and *scaled* the delta after
+    # `World#time_scale`.
+    def begin_frame(seconds : Float64, scaled : Float64 = seconds) : Nil
       @real_delta = seconds
-      @delta = seconds * @scale
+      @delta = scaled * @scale
       @real_elapsed += @real_delta
       @elapsed += @delta
     end

@@ -37,7 +37,7 @@ module Garnet
       schedule = world.schedule
 
       schedule.add(:input, ORDER, name: "gameplay.time") do |w, _|
-        time.begin_frame(w.schedule.frame_seconds)
+        time.begin_frame(w.schedule.frame_seconds, w.schedule.scaled_frame_seconds)
       end
       schedule.add(:fixed_update, ORDER, name: "gameplay.fixed") do |w, _|
         time.begin_fixed(w.schedule.fixed_seconds.to_f64)
