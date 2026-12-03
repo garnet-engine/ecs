@@ -276,14 +276,25 @@ module Garnet
       @watchdog = Thread.new("garnet.gc-valve") { watch(nanos) }
     end
 
+    # Sleeps the calling OS thread without touching the fiber scheduler
+    # or allocating. Windows has no `nanosleep`, so it rounds up to whole
+    # milliseconds through `Sleep`.
+    protected def self.native_sleep(nanos : Int64) : Nil
+      {% if flag?(:win32) %}
+        LibC.Sleep(LibC::DWORD.new((nanos + 999_999) // 1_000_000))
+      {% else %}
+        request = LibC::Timespec.new
+        request.tv_sec = typeof(request.tv_sec).new(nanos // 1_000_000_000)
+        request.tv_nsec = typeof(request.tv_nsec).new(nanos % 1_000_000_000)
+        LibC.nanosleep(pointerof(request), nil)
+      {% end %}
+    end
+
     # The watchdog loop. It never allocates, so it never triggers a
     # collection or runs finalizers itself.
     private def watch(nanos : Int64) : Nil
-      request = LibC::Timespec.new
-      request.tv_sec = typeof(request.tv_sec).new(nanos // 1_000_000_000)
-      request.tv_nsec = typeof(request.tv_nsec).new(nanos % 1_000_000_000)
       until @stop.get(:acquire)
-        LibC.nanosleep(pointerof(request), nil)
+        GCPolicy.native_sleep(nanos)
         next if @valve_open.get(:acquire)
         if GCRuntime.bytes_since_gc > @hard_limit.get(:relaxed)
           @valve_open.set(true, :release)
