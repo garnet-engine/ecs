@@ -10,17 +10,17 @@ private def simulate_ids : NamedTuple(started: Array(UInt64), finished: Array(UI
   started = [] of UInt64
   first = ship.tween(Transform, to: {x: 10}, over: 200.milliseconds)
   child = nil.as(Garnet::Tween?)
-  group = world.tween_sequence do |s|
-    child = s.tween(ship, Transform, by: {y: 5}, over: 100.milliseconds)
-    s.wait 100.milliseconds
+  group = world.tween_sequence do |sequence|
+    child = sequence.tween(ship, Transform, by: {y: 5}, over: 100.milliseconds)
+    sequence.wait 100.milliseconds
   end
-  value = world.tween(from: 0.0, to: 1.0, over: 100.milliseconds) { |_v| }
+  value = world.tween(from: 0.0, to: 1.0, over: 100.milliseconds) { |_value| }
   started.concat([first.id, child.try(&.id) || 0_u64, group.id, value.id])
-  script = world.script do |s|
-    s.tween(over: 100.milliseconds) { |_amount| }
-    s.wait 100.milliseconds
+  script = world.script do |steps|
+    steps.tween(over: 100.milliseconds) { |_amount| }
+    steps.wait 100.milliseconds
   end
-  second = world.script { |s| s.wait 100.milliseconds }
+  second = world.script(&.wait(100.milliseconds))
   finished = [] of UInt64
   scripts = [script.id, second.id]
   8.times do

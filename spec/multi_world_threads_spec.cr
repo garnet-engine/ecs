@@ -90,7 +90,7 @@ describe "Several worlds on several threads" do
           world = Garnet::World.new
           50.times do
             tween_ids[index] << world.tween(over: 1.second) { |_amount| }.id
-            script_ids[index] << world.script { |s| s.wait 1.second }.id
+            script_ids[index] << world.script(&.wait(1.second)).id
           end
           world.frame(1_f32 / 60_f32)
         end
