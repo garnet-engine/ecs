@@ -231,7 +231,11 @@ be listed with `schedule.systems`, and toggled with `enable` and `disable`.
 Set `schedule.profiling = true` to record each system's last duration.
 `schedule.each_frame_timing { |timing| }` then yields each system's summed
 time and run count for the latest frame (fixed updates may run several
-times), without allocating, for profilers that sample every frame.
+times), without allocating, for profilers that sample every frame. Each
+timing also says when the system's first run began (`started`, counted from
+`schedule.frame_started`) and on which thread (`lane`: 0 for the World
+thread, `n` for `Jobs` worker `n - 1` in a parallel batch), so profilers can
+draw systems as timeline lanes.
 Systems registered during a frame start after the current phase.
 
 ### Time scale and hit-stop
