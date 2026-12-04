@@ -139,7 +139,14 @@ module Garnet
     # One system's time in the latest frame, from `#each_frame_timing`.
     # *runs* counts how often it ran (several times for fixed updates that
     # caught up) and *duration* sums those runs.
-    record SystemTiming, name : String?, phase : Phase, duration : Time::Span, runs : Int32
+    #
+    # *started* is when its first run began, counted from `#frame_started`,
+    # and *lane* is the thread it ran on: 0 for the thread that advanced the
+    # schedule (the World thread), and `n` for `Jobs` worker `n - 1` when a
+    # parallel batch ran it there. Together they place the system on a
+    # timeline.
+    record SystemTiming, name : String?, phase : Phase, duration : Time::Span, runs : Int32,
+      started : Time::Span = Time::Span.zero, lane : Int32 = 0
 
     private class Entry
       getter order : Int32
@@ -157,12 +164,20 @@ module Garnet
       property last_duration : Time::Span? = nil
       property frame_duration = Time::Span.zero
       property frame_runs = 0
+      property frame_started = Time::Span.zero
+      property frame_lane = 0
 
       def initialize(@phase, @order, @run, @registration, @run_if, @access, @sets, @before, @after, @serial, @delta)
       end
 
-      # Records one profiled run that took *duration*.
-      def note_run(duration : Time::Span) : Nil
+      # Records one profiled run that began *started* into the frame, took
+      # *duration* and ran on *lane*. The frame keeps its first run's start
+      # and lane.
+      def note_run(started : Time::Span, duration : Time::Span, lane : Int32) : Nil
+        if @frame_runs == 0
+          @frame_started = started
+          @frame_lane = lane
+        end
         @last_duration = duration
         @frame_duration += duration
         @frame_runs += 1
@@ -200,6 +215,9 @@ module Garnet
     property? parallel = false
     # Returns the number of completed `#advance` calls.
     getter frame_count = 0_u64
+    # When the latest `#advance` began, while `#profiling?` is on.
+    # `SystemTiming#started` counts from it.
+    getter frame_started : Time::Instant? = nil
     # Fraction of a fixed step accumulated but not yet simulated, from 0 to 1.
     # Use it to interpolate rendered positions between fixed ticks.
     getter fixed_alpha = 0_f32
@@ -376,7 +394,8 @@ module Garnet
         next unless @systems.has_key?(phase)
         resolved(phase).each do |entry|
           next if entry.frame_runs == 0
-          yield SystemTiming.new(entry.registration.name, phase, entry.frame_duration, entry.frame_runs)
+          yield SystemTiming.new(entry.registration.name, phase, entry.frame_duration, entry.frame_runs,
+            entry.frame_started, entry.frame_lane)
         end
       end
     end
@@ -469,6 +488,7 @@ module Garnet
 
     private def reset_frame_timings : Nil
       return unless profiling?
+      @frame_started = Time.instant
       @systems.each_value do |entries|
         entries.each do |entry|
           entry.frame_duration = Time::Span.zero
@@ -549,7 +569,7 @@ module Garnet
         body = -> do
           started = Time.instant if profiling?
           entry.run.call(@world, delta)
-          started.try { |time| entry.note_run(Time.instant - time) }
+          started.try { |time| note_run(entry, time, batch_lane) }
           nil
         end
         {entry.access, entry.last_tick || 0_u64, body}
@@ -566,7 +586,7 @@ module Garnet
         if profiling?
           started = Time.instant
           entry.run.call(@world, seconds)
-          entry.note_run(Time.instant - started)
+          note_run(entry, started, 0)
         else
           entry.run.call(@world, seconds)
         end
@@ -575,6 +595,19 @@ module Garnet
         @world.change_baseline = nil
         entry.last_tick = @world.revision
       end
+    end
+
+    private def note_run(entry : Entry, started : Time::Instant, lane : Int32) : Nil
+      origin = @frame_started || started
+      entry.note_run(started - origin, Time.instant - started, lane)
+    end
+
+    # The timeline lane of the thread running a parallel batch's system: 0
+    # on the thread that advances the schedule, else its worker number + 1.
+    private def batch_lane : Int32
+      jobs = @world.jobs
+      index = jobs.worker_index
+      index >= jobs.worker_count ? 0 : index + 1
     end
 
     private def flush_pending : Nil
