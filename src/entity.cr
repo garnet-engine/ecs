@@ -24,6 +24,7 @@ class Garnet::Entity
 
   # Returns the world associated with this node, or `nil` for a detached builder.
   getter world : World?
+  @id = 0_u64
   # Returns the parent recorded by the owning world, when present.
   getter parent : Entity?
   @handle : EntityHandle?
@@ -33,6 +34,36 @@ class Garnet::Entity
   @systems = PriorityQueue(System).new
   # Reports whether this entity has been marked dead or destroyed.
   getter? dead = false
+
+  # Returns the entity's id, unique within its `World` and never reused there.
+  #
+  # The world assigns ids in increasing order as entities join it, starting
+  # at 1. The id stays the same for the entity's whole life (and afterwards,
+  # for logs written from removal hooks), so use it as a hash key or in log
+  # lines instead of `object_id`, which the garbage collector can reuse for a
+  # later object. Raises for a detached builder; see `#id?`.
+  def id : UInt64
+    id? || raise World::Error.new("Entity has no World")
+  end
+
+  # Returns the entity's id within its world, or `nil` for a detached builder.
+  def id? : UInt64?
+    @id unless @id == 0
+  end
+
+  # Writes `Entity#<id>`, or `Entity(detached)` for a builder.
+  def to_s(io : IO) : Nil
+    if id = id?
+      io << "Entity#" << id
+    else
+      io << "Entity(detached)"
+    end
+  end
+
+  # :ditto:
+  def inspect(io : IO) : Nil
+    to_s(io)
+  end
 
   # Returns the assigned world handle, raising for a detached builder.
   def handle : EntityHandle
@@ -280,7 +311,7 @@ class Garnet::Entity
   end
 
   # :nodoc:
-  protected def attach_to_world(@world : World, @handle : EntityHandle, @parent : Entity?)
+  protected def attach_to_world(@world : World, @handle : EntityHandle, @parent : Entity?, @id : UInt64)
     @components.try &.each_value { |component| component.install(@world.not_nil!, self) }
     @components = nil
   end

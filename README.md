@@ -94,6 +94,11 @@ Store `entity.ref` (an `EntityHandle`) in components that point at other
 entities, and resolve it with `handle.resolve?(world)` or `handle.alive?(world)`;
 a destroyed entity's handle never resolves again, even if its slot is reused.
 
+`entity.id` is a `UInt64` the world assigns when the entity joins it,
+counting up from 1 and never reused within that world. Use it to key hashes
+and in log lines (`entity.to_s` prints `Entity#42`); don't use `object_id`,
+which the garbage collector can hand to a later object.
+
 ### Reading a component when you need it
 
 `entity.component_ref(Health)` is a `ComponentRef`: a handle on one
