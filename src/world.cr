@@ -334,6 +334,8 @@ module Garnet
     @id : UInt64 = @@next_id.add(1_u64)
     @members = [] of Entity?
     @generations = [] of UInt64
+    # The last `Entity#id` assigned; ids are never reused.
+    @last_entity_id = 0_u64
     @free = [] of Int32
     @stores = [] of Store?
     @resources = [] of ResourceSlot?
@@ -1477,7 +1479,8 @@ module Garnet
       end
       @members[slot] = entity
       @roots << entity unless parent
-      entity.attach_to_world(self, EntityHandle.new(@id, slot, @generations[slot]), parent)
+      @last_entity_id += 1
+      entity.attach_to_world(self, EntityHandle.new(@id, slot, @generations[slot]), parent, @last_entity_id)
       track_updates(entity) if entity.has_updates?
       @structure_revision = next_revision
       entity.children.each { |child| take_subtree(child, entity) }
