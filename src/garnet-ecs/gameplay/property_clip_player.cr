@@ -115,8 +115,8 @@ module Garnet
           best_entry = registry[prefix]
         end
       end
-      entry = best_entry || return nil
-      field_path = entry.resolve_path.call(raw[(best_len + 1)..]) || return nil
+      entry = best_entry || return
+      field_path = entry.resolve_path.call(raw[(best_len + 1)..]) || return
       target_id = target_kind.component? ? ComponentTypes.dense(entry.crystal_type_id) : entry.crystal_type_id
       BoundPropertyTrack.new(target_kind, target_id, field_path.field_index, field_path.lane, track)
     end

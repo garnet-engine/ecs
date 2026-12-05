@@ -178,7 +178,7 @@ module Garnet
       def reflect_read_scalar(slot : Int32, field_index : Int32, lane : Int32 = -1) : Garnet::Reflect::ScalarValue
         {% if T < Garnet::Reflect::Object %}
           offset = index(slot)
-          return nil if offset < 0
+          return if offset < 0
           @values.unsafe_fetch(offset).reflect_read_scalar(field_index, lane)
         {% else %}
           nil
@@ -937,8 +937,8 @@ module Garnet
 
     # Zero-allocation read of a reflected component field or lane on *entity*.
     def read_reflected_scalar(entity : Entity, component_id : Int32, field_index : Int32, lane : Int32 = -1) : Garnet::Reflect::ScalarValue
-      return nil if entity.dead?
-      store = @stores[component_id]? || return nil
+      return if entity.dead?
+      store = @stores[component_id]? || return
       store.reflect_read_scalar(entity.handle.slot, field_index, lane)
     end
 
