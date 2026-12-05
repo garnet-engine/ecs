@@ -1,4 +1,5 @@
 require "garnet-jobs"
+require "garnet-reflect"
 
 module Garnet
   # Identifies a live entity within one world and one generation of its storage slot.
@@ -114,6 +115,38 @@ module Garnet
 
       def added(entity : Entity, world : World) : Nil
       end
+
+      def crystal_type_id : Int32
+        -1
+      end
+
+      def reflect_type_info? : Garnet::Reflect::TypeInfo?
+        nil
+      end
+
+      def reflect_read_scalar(slot : Int32, field_index : Int32, lane : Int32 = -1) : Garnet::Reflect::ScalarValue
+        nil
+      end
+
+      def reflect_write_scalar(slot : Int32, field_index : Int32, value : Float64, revision : UInt64, lane : Int32 = -1) : Bool
+        false
+      end
+
+      def reflect_write_json(slot : Int32, builder : JSON::Builder, *, include_nil : Bool = false, saved_only : Bool = false) : Bool
+        false
+      end
+
+      def reflect_apply_json(slot : Int32, parser : JSON::PullParser, revision : UInt64) : Bool
+        false
+      end
+
+      def reflect_write_binary(slot : Int32, writer : Garnet::Reflect::BinaryWriter, *, replicated_only : Bool = false, saved_only : Bool = false) : Bool
+        false
+      end
+
+      def reflect_apply_binary(slot : Int32, reader : Garnet::Reflect::BinaryReader, revision : UInt64) : Bool
+        false
+      end
     end
 
     # :nodoc:
@@ -128,6 +161,99 @@ module Garnet
 
       def name : String
         T.name
+      end
+
+      def crystal_type_id : Int32
+        T.crystal_type_id
+      end
+
+      def reflect_type_info? : Garnet::Reflect::TypeInfo?
+        {% if T < Garnet::Reflect::Object %}
+          T.reflect_type_info
+        {% else %}
+          nil
+        {% end %}
+      end
+
+      def reflect_read_scalar(slot : Int32, field_index : Int32, lane : Int32 = -1) : Garnet::Reflect::ScalarValue
+        {% if T < Garnet::Reflect::Object %}
+          offset = index(slot)
+          return nil if offset < 0
+          @values.unsafe_fetch(offset).reflect_read_scalar(field_index, lane)
+        {% else %}
+          nil
+        {% end %}
+      end
+
+      def reflect_write_scalar(slot : Int32, field_index : Int32, value : Float64, revision : UInt64, lane : Int32 = -1) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          offset = index(slot)
+          return false if offset < 0
+          if T.reflect_write_scalar_ptr(pointer_at(offset), field_index, value, lane)
+            touch(offset, revision)
+            true
+          else
+            false
+          end
+        {% else %}
+          false
+        {% end %}
+      end
+
+      def reflect_write_json(slot : Int32, builder : JSON::Builder, *, include_nil : Bool = false, saved_only : Bool = false) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          offset = index(slot)
+          return false if offset < 0
+          @values.unsafe_fetch(offset).reflect_write_json(builder, include_nil: include_nil, saved_only: saved_only)
+          true
+        {% else %}
+          false
+        {% end %}
+      end
+
+      def reflect_apply_json(slot : Int32, parser : JSON::PullParser, revision : UInt64) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          offset = index(slot)
+          return false if offset < 0
+          current = @values.unsafe_fetch(offset)
+          {% if T.struct? %}
+            @values[offset] = T.reflect_read_json(parser, current)
+          {% else %}
+            current.reflect_merge_json(parser)
+          {% end %}
+          touch(offset, revision)
+          true
+        {% else %}
+          false
+        {% end %}
+      end
+
+      def reflect_write_binary(slot : Int32, writer : Garnet::Reflect::BinaryWriter, *, replicated_only : Bool = false, saved_only : Bool = false) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          offset = index(slot)
+          return false if offset < 0
+          @values.unsafe_fetch(offset).reflect_write_binary(writer, replicated_only: replicated_only, saved_only: saved_only)
+          true
+        {% else %}
+          false
+        {% end %}
+      end
+
+      def reflect_apply_binary(slot : Int32, reader : Garnet::Reflect::BinaryReader, revision : UInt64) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          offset = index(slot)
+          return false if offset < 0
+          current = @values.unsafe_fetch(offset)
+          {% if T.struct? %}
+            @values[offset] = T.reflect_read_binary(reader, current)
+          {% else %}
+            current.reflect_merge_binary(reader)
+          {% end %}
+          touch(offset, revision)
+          true
+        {% else %}
+          false
+        {% end %}
       end
 
       def size : Int32
@@ -271,6 +397,41 @@ module Garnet
 
     # :nodoc:
     abstract class ResourceSlot
+      def name : String
+        raise NotImplementedError.new("ResourceSlot#name")
+      end
+
+      def crystal_type_id : Int32
+        -1
+      end
+
+      def reflect_type_info? : Garnet::Reflect::TypeInfo?
+        nil
+      end
+
+      def reflect_read_scalar(field_index : Int32, lane : Int32 = -1) : Garnet::Reflect::ScalarValue
+        nil
+      end
+
+      def reflect_write_scalar(field_index : Int32, value : Float64, lane : Int32 = -1) : Bool
+        false
+      end
+
+      def reflect_write_json(builder : JSON::Builder, *, include_nil : Bool = false, saved_only : Bool = false) : Bool
+        false
+      end
+
+      def reflect_apply_json(parser : JSON::PullParser) : Bool
+        false
+      end
+
+      def reflect_write_binary(writer : Garnet::Reflect::BinaryWriter, *, replicated_only : Bool = false, saved_only : Bool = false) : Bool
+        false
+      end
+
+      def reflect_apply_binary(reader : Garnet::Reflect::BinaryReader) : Bool
+        false
+      end
     end
 
     # :nodoc:
@@ -278,6 +439,87 @@ module Garnet
       property value : T
 
       def initialize(@value : T)
+      end
+
+      def name : String
+        T.name
+      end
+
+      def crystal_type_id : Int32
+        T.crystal_type_id
+      end
+
+      def reflect_type_info? : Garnet::Reflect::TypeInfo?
+        {% if T < Garnet::Reflect::Object %}
+          T.reflect_type_info
+        {% else %}
+          nil
+        {% end %}
+      end
+
+      def reflect_read_scalar(field_index : Int32, lane : Int32 = -1) : Garnet::Reflect::ScalarValue
+        {% if T < Garnet::Reflect::Object %}
+          @value.reflect_read_scalar(field_index, lane)
+        {% else %}
+          nil
+        {% end %}
+      end
+
+      def reflect_write_scalar(field_index : Int32, value : Float64, lane : Int32 = -1) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          {% if T.struct? %}
+            @value = @value.reflect_with_scalar(field_index, value, lane)
+            true
+          {% else %}
+            @value.reflect_set_scalar(field_index, value, lane)
+          {% end %}
+        {% else %}
+          false
+        {% end %}
+      end
+
+      def reflect_write_json(builder : JSON::Builder, *, include_nil : Bool = false, saved_only : Bool = false) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          @value.reflect_write_json(builder, include_nil: include_nil, saved_only: saved_only)
+          true
+        {% else %}
+          false
+        {% end %}
+      end
+
+      def reflect_apply_json(parser : JSON::PullParser) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          {% if T.struct? %}
+            @value = T.reflect_read_json(parser, @value)
+          {% else %}
+            @value.reflect_merge_json(parser)
+          {% end %}
+          true
+        {% else %}
+          false
+        {% end %}
+      end
+
+      def reflect_write_binary(writer : Garnet::Reflect::BinaryWriter, *, replicated_only : Bool = false, saved_only : Bool = false) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          @value.reflect_write_binary(writer, replicated_only: replicated_only, saved_only: saved_only)
+          true
+        {% else %}
+          false
+        {% end %}
+      end
+
+      def reflect_apply_binary(reader : Garnet::Reflect::BinaryReader) : Bool
+        {% if T < Garnet::Reflect::Object %}
+          {% if T.struct? %}
+            @value = T.reflect_read_binary(reader, @value)
+          {% else %}
+            @value.reflect_merge_binary(reader)
+          {% end %}
+          true
+        {% else %}
+          false
+        {% end %}
       end
     end
 
@@ -623,6 +865,89 @@ module Garnet
         @resources[id] = nil
         slot.as(ResourceBox(T)).value
       end
+    end
+
+    # Yields every installed `ResourceSlot` in this world.
+    def each_resource(& : ResourceSlot ->) : Nil
+      @resources.each do |slot|
+        yield slot if slot
+      end
+    end
+
+    # Returns the installed `ResourceSlot` matching *reflect_id*, or `nil`.
+    def resource_slot?(reflect_id : String) : ResourceSlot?
+      @resources.each do |slot|
+        next unless slot
+        return slot if slot.reflect_type_info?.try(&.id) == reflect_id
+      end
+      nil
+    end
+
+    # Returns the installed `ResourceSlot` for *crystal_type_id* in O(1), or `nil`.
+    def resource_slot_by_crystal_type_id?(crystal_type_id : Int32) : ResourceSlot?
+      @resources[ComponentTypes.dense(crystal_type_id)]?
+    end
+
+    # Returns the dense component store index for *type*.
+    def component_id_for(type : T.class) : Int32 forall T
+      ComponentId(T).id
+    end
+
+    # Returns the dense component store index for *crystal_type_id*.
+    def component_id_for_crystal_type_id(crystal_type_id : Int32) : Int32
+      ComponentTypes.dense(crystal_type_id)
+    end
+
+    # Returns the component store at dense *component_id*, or `nil`.
+    def store_by_id?(component_id : Int32) : Store?
+      @stores[component_id]?
+    end
+
+    # Returns the component store for *crystal_type_id* in O(1), or `nil`.
+    def store_by_crystal_type_id?(crystal_type_id : Int32) : Store?
+      @stores[ComponentTypes.dense(crystal_type_id)]?
+    end
+
+    # Returns the component store whose reflected `TypeInfo#id` equals *reflect_id*, or `nil`.
+    def store_by_reflect_id?(reflect_id : String) : Store?
+      @stores.each do |store|
+        next unless store
+        return store if store.reflect_type_info?.try(&.id) == reflect_id
+      end
+      nil
+    end
+
+    # Yields every instantiated component store in this world.
+    def each_store(& : Store ->) : Nil
+      @stores.each do |store|
+        yield store if store
+      end
+    end
+
+    # Yields every reflected component store attached to *entity*.
+    def each_reflected_component(entity : Entity, & : Store ->) : Nil
+      return if entity.dead?
+      slot = entity.handle.slot
+      @stores.each do |store|
+        next unless store
+        next unless store.reflect_type_info?
+        yield store if store.has?(slot)
+      end
+    end
+
+    # Zero-allocation read of a reflected component field or lane on *entity*.
+    def read_reflected_scalar(entity : Entity, component_id : Int32, field_index : Int32, lane : Int32 = -1) : Garnet::Reflect::ScalarValue
+      return nil if entity.dead?
+      store = @stores[component_id]? || return nil
+      store.reflect_read_scalar(entity.handle.slot, field_index, lane)
+    end
+
+    # Zero-allocation in-place write of a reflected component field or lane on *entity*,
+    # advancing component revision so `changed:` queries observe the update.
+    def write_reflected_scalar(entity : Entity, component_id : Int32, field_index : Int32, value : Float64, lane : Int32 = -1) : Bool
+      return false if entity.dead?
+      store = @stores[component_id]? || return false
+      store.reflect_write_scalar(entity.handle.slot, field_index, value, next_revision, lane)
     end
 
     # ---------------------------------------------------------------------

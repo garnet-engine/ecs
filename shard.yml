@@ -7,6 +7,10 @@ authors:
   - Stephen Belanger <admin@stephenbelanger.com>
 
 dependencies:
+  # Compile-time reflection, streaming JSON/binary codecs, and delta bitmasks.
+  garnet-reflect:
+    github: garnet-engine/reflect
+    branch: main
   # Threading primitives: Jobs, Pipeline, CommandQueue, ReleaseQueue.
   garnet-jobs:
     github: garnet-engine/jobs
