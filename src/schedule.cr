@@ -231,6 +231,9 @@ module Garnet
     getter scaled_frame_seconds = 0.0
 
     @systems = Hash(Phase, Array(Entry)).new { |hash, phase| hash[phase] = [] of Entry }
+    @custom_phases = {} of String => Array(Entry)
+    @custom_phase_order = Hash(Phase, Array(String)).new { |hash, phase| hash[phase] = [] of String }
+    @custom_resolved = {} of String => Array(Entry)
     @pending = [] of Entry
     # Each phase's systems in dispatch order, once resolved; dropped when
     # its systems change.
@@ -245,6 +248,61 @@ module Garnet
       if !@fixed_seconds.finite? || @fixed_seconds <= 0 || @max_fixed_steps < 1
         raise ArgumentError.new("Schedule requires a positive fixed step and catch-up limit")
       end
+    end
+
+    # Defines a custom named phase (sub-schedule) that runs automatically right
+    # after *after* during `#advance`, or on demand via `#run_phase`.
+    #
+    # Systems registered into *name* via `schedule.add(name, ...)` support the
+    # full ordering (`before:`, `after:`, `in_set:`) and parallel DAG access
+    # (`reads:`, `writes:`) model.
+    def define_phase(name : String, *, after : Phase = Phase::Update) : Nil
+      return if @custom_phases.has_key?(name)
+      @custom_phases[name] = [] of Entry
+      @custom_phase_order[after] << name
+    end
+
+    # Reports whether a custom named phase *name* has been defined.
+    def has_phase?(name : String) : Bool
+      @custom_phases.has_key?(name)
+    end
+
+    # Registers a system into the custom named phase *phase_name* (defined via
+    # `#define_phase`). Raises `World::Error` if the phase has not been defined.
+    def add(phase_name : String, order : Int32 = 0, *, name : String? = nil, run_if : Proc(World, Bool)? = nil, in_state : S = nil,
+            reads : R = nil, writes : W = nil, in_set : (String | Enumerable(String))? = nil,
+            before : (String | Enumerable(String))? = nil, after : (String | Enumerable(String))? = nil,
+            delta : Delta? = nil, &block : World, Float32 ->) : Registration forall S, R, W
+      entries = @custom_phases[phase_name]? || raise World::Error.new("Unknown custom phase #{phase_name.inspect}. Call schedule.define_phase(#{phase_name.inspect}) first")
+      access = Schedule.access(name, reads, writes)
+      condition = run_if
+      {% unless S == Nil %}
+        state = in_state
+        states = @world.state(S)
+        check = ->(_world : World) { states.current == state }
+        condition = if previous = condition
+                      ->(world : World) { check.call(world) && previous.call(world) }
+                    else
+                      check
+                    end
+      {% end %}
+      registration = Registration.new(name) do |closed|
+        entries.reject! { |entry| entry.registration.same?(closed) }
+        @custom_resolved.delete(phase_name)
+      end
+      @serial += 1
+      entry = Entry.new(Phase::Update, order, block, registration, condition, access, Schedule.names(in_set),
+        Schedule.names(before), Schedule.names(after), @serial, delta)
+      index = entries.index { |existing| existing.order > entry.order } || entries.size
+      entries.insert(index, entry)
+      @custom_resolved.delete(phase_name)
+      @world.track_registration(registration)
+    end
+
+    # Runs the custom named phase *phase_name* once immediately.
+    def run_phase(phase_name : String, seconds : Float32 = 0_f32) : Nil
+      raise World::Error.new("Unknown custom phase #{phase_name.inspect}") unless @custom_phases.has_key?(phase_name)
+      dispatch_entries(resolved_custom(phase_name), seconds, seconds)
     end
 
     # Registers a system for *phase*. Lower *order* values run first.
@@ -499,7 +557,7 @@ module Garnet
 
     # *seconds* after the world's `TimeScale` resource, if any, scaled it.
     private def scale_frame(seconds : Float64) : Float64
-      if time_scale = @world.resource?(TimeScale)
+      if time_scale = @world.raw_resource?(TimeScale)
         time_scale.advance(seconds)
       else
         seconds
@@ -522,16 +580,25 @@ module Garnet
     # frame, and for startup and fixed ticks, it equals *seconds*.
     private def dispatch(phase : Phase, seconds : Float32, scaled : Float32 = seconds) : Nil
       if @systems.has_key?(phase)
-        entries = resolved(phase)
-        if parallel? && @world.jobs.parallel?
-          dispatch_batches(entries, seconds, scaled)
-        else
-          # Systems run outside any boundary: their structural changes apply
-          # immediately, and only query iteration defers them to its end.
-          entries.each { |entry| run_entry(entry, entry.scaled? ? scaled : seconds) if runnable?(entry) }
+        dispatch_entries(resolved(phase), seconds, scaled)
+      end
+      if custom_names = @custom_phase_order[phase]?
+        custom_names.each do |phase_name|
+          dispatch_entries(resolved_custom(phase_name), seconds, scaled)
         end
       end
       flush_pending
+    end
+
+    private def dispatch_entries(entries : Array(Entry), seconds : Float32, scaled : Float32) : Nil
+      if parallel? && @world.jobs.parallel?
+        dispatch_dag(entries, seconds, scaled)
+      else
+        # Systems run outside any boundary: their structural changes apply
+        # immediately, and only query iteration defers them to its end.
+        entries.each { |entry| run_entry(entry, entry.scaled? ? scaled : seconds) if runnable?(entry) }
+      end
+      @world.flush_commands
     end
 
     # Whether *entry* is live, enabled and its `run_if` holds now.
@@ -542,29 +609,30 @@ module Garnet
       true
     end
 
-    # Runs *entries* in conflict-free groups: a group of one as usual, a
-    # larger one at once through `World#run_concurrently`.
-    private def dispatch_batches(entries : Array(Entry), seconds : Float32, scaled : Float32) : Nil
-      group = [] of Entry
+    # Partitions *entries* at undeclared (serial-barrier) systems and executes
+    # each declared segment as a true conflict-aware dependency DAG using
+    # lock-free atomic dependency counters (`World#run_dag_systems`).
+    private def dispatch_dag(entries : Array(Entry), seconds : Float32, scaled : Float32) : Nil
+      segment = [] of Entry
       entries.each do |entry|
         next unless runnable?(entry)
-        unless entry.access.declared? && group.all? { |other| other.access.declared? && !other.access.conflicts_with?(entry.access) }
-          run_group(group, seconds, scaled)
-          group = [] of Entry
-        end
-        group << entry
-        unless entry.access.declared?
-          run_group(group, seconds, scaled)
-          group = [] of Entry
+        if entry.access.declared?
+          segment << entry
+        else
+          run_dag_segment(segment, seconds, scaled)
+          segment = [] of Entry
+          run_entry(entry, entry.scaled? ? scaled : seconds)
         end
       end
-      run_group(group, seconds, scaled)
+      run_dag_segment(segment, seconds, scaled)
     end
 
-    private def run_group(group : Array(Entry), seconds : Float32, scaled : Float32) : Nil
-      return if group.empty?
-      return run_entry(group.first, group.first.scaled? ? scaled : seconds) if group.size == 1
-      bodies = group.map do |entry|
+    private def run_dag_segment(segment : Array(Entry), seconds : Float32, scaled : Float32) : Nil
+      return if segment.empty?
+      return run_entry(segment.first, segment.first.scaled? ? scaled : seconds) if segment.size == 1
+
+      successors, in_degrees, depths = build_segment_dag(segment)
+      bodies = segment.map do |entry|
         delta = entry.scaled? ? scaled : seconds
         body = -> do
           started = Time.instant if profiling?
@@ -574,8 +642,46 @@ module Garnet
         end
         {entry.access, entry.last_tick || 0_u64, body}
       end
-      revision = @world.run_concurrently(bodies)
-      group.each(&.last_tick=(revision))
+      revisions = @world.run_dag_systems(bodies, successors, in_degrees, depths)
+      segment.each_with_index { |entry, index| entry.last_tick = revisions[index] }
+    end
+
+    private def build_segment_dag(segment : Array(Entry)) : {Array(Array(Int32)), Array(Int32), Array(Int32)}
+      n = segment.size
+      successors = Array.new(n) { [] of Int32 }
+      in_degrees = Array.new(n, 0)
+      depths = Array.new(n, 0)
+
+      # Because `segment` is already in topological order, any edge only goes
+      # from an earlier index `i` to a later index `j`. Add edge `i -> j`
+      # whenever explicit ordering or access conflict requires `i` before `j`.
+      n.times do |i|
+        first = segment[i]
+        ((i + 1)...n).each do |j|
+          second = segment[j]
+          if must_precede?(first, second)
+            successors[i] << j
+            in_degrees[j] += 1
+            next_depth = depths[i] + 1
+            depths[j] = next_depth if next_depth > depths[j]
+          end
+        end
+      end
+      {successors, in_degrees, depths}
+    end
+
+    private def must_precede?(first : Entry, second : Entry) : Bool
+      return true if first.access.conflicts_with?(second.access)
+      return true if first.before.any? { |label| second.labelled?(label) }
+      second.after.any? { |label| first.labelled?(label) }
+    end
+
+    private def resolved_custom(phase_name : String) : Array(Entry)
+      if cached = @custom_resolved[phase_name]?
+        return cached
+      end
+      entries = @custom_phases[phase_name]?.try(&.reject(&.registration.closed?)) || [] of Entry
+      @custom_resolved[phase_name] = resolve_entries(entries, phase_name)
     end
 
     # Runs one system on this thread, as the serial dispatch does.
@@ -631,7 +737,11 @@ module Garnet
         return cached
       end
       entries = @systems[phase]?.try(&.reject(&.registration.closed?)) || [] of Entry
-      return @resolved[phase] = entries if entries.none? { |entry| !entry.before.empty? || !entry.after.empty? }
+      @resolved[phase] = resolve_entries(entries, phase.to_s)
+    end
+
+    private def resolve_entries(entries : Array(Entry), phase_label : String) : Array(Entry)
+      return entries if entries.none? { |entry| !entry.before.empty? || !entry.after.empty? }
       successors = Array.new(entries.size) { Set(Int32).new }
       entries.each_with_index do |entry, from|
         entries.each_with_index do |other, target|
@@ -655,10 +765,10 @@ module Garnet
         end
       end
       if order.size < entries.size
-        raise World::Error.new("Systems in #{phase} must run before and after each other: #{cycle(entries, successors, incoming)}. " \
+        raise World::Error.new("Systems in #{phase_label} must run before and after each other: #{cycle(entries, successors, incoming)}. " \
                                "Remove one of their before:/after: constraints")
       end
-      @resolved[phase] = order
+      order
     end
 
     # One cycle among the systems left with incoming edges, as names.
