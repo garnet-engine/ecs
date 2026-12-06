@@ -116,6 +116,9 @@ module Garnet
       def added(entity : Entity, world : World) : Nil
       end
 
+      def prune_removed(through : UInt64) : Nil
+      end
+
       def crystal_type_id : Int32
         -1
       end
@@ -156,8 +159,11 @@ module Garnet
       getter slots = [] of Int32
       @values = [] of T
       @revisions = [] of UInt64
+      @added_revisions = [] of UInt64
       @added = [] of {Schedule::Registration, Proc(Entity, T, Nil)}
+      @changed = [] of {Schedule::Registration, Proc(Entity, T, Nil)}
       @removed = [] of {Schedule::Registration, Proc(Entity, T, Nil)}
+      @removed_entries = [] of {UInt64, EntityHandle}
 
       def name : String
         T.name
@@ -293,6 +299,16 @@ module Garnet
       end
 
       @[AlwaysInline]
+      def added_revision_at(offset : Int32) : UInt64
+        @added_revisions.unsafe_fetch(offset)
+      end
+
+      @[AlwaysInline]
+      def has_change_hooks? : Bool
+        !@changed.empty?
+      end
+
+      @[AlwaysInline]
       def replace_at(offset : Int32, value : T, revision : UInt64) : Nil
         @values[offset] = value
         @revisions[offset] = revision
@@ -329,6 +345,7 @@ module Garnet
           @slots << slot
           @values << value
           @revisions << revision
+          @added_revisions << revision
           true
         else
           @values[offset] = value
@@ -341,11 +358,13 @@ module Garnet
         offset = index(slot)
         return if offset < 0
         value = @values.unsafe_fetch(offset)
+        @removed_entries << {world.revision, entity.handle}
         last = @slots.size - 1
         if @ordered && offset != last
           @slots.delete_at(offset)
           @values.delete_at(offset)
           @revisions.delete_at(offset)
+          @added_revisions.delete_at(offset)
           (offset...@slots.size).each { |moved| @indices[@slots.unsafe_fetch(moved)] = moved }
           @indices[slot] = -1
           notify(@removed, entity, value, world)
@@ -357,11 +376,13 @@ module Garnet
           @slots[offset] = moved
           @values[offset] = @values[last]
           @revisions[offset] = @revisions[last]
+          @added_revisions[offset] = @added_revisions[last]
         end
         @indices[slot] = -1
         @slots.pop
         @values.pop
         @revisions.pop
+        @added_revisions.pop
         notify(@removed, entity, value, world)
       end
 
@@ -372,16 +393,39 @@ module Garnet
         end
       end
 
+      def changed(entity : Entity, value : T, world : World) : Nil
+        return if @changed.empty?
+        notify(@changed, entity, value, world)
+      end
+
       def on_add(registration, block) : Nil
         @added << {registration, block}
+      end
+
+      def on_change(registration, block) : Nil
+        @changed << {registration, block}
       end
 
       def on_remove(registration, block) : Nil
         @removed << {registration, block}
       end
 
+      def removed_after(baseline : UInt64?) : Array(EntityHandle)
+        result = [] of EntityHandle
+        @removed_entries.each do |(rev, handle)|
+          result << handle if baseline.nil? || rev > baseline
+        end
+        result
+      end
+
+      def prune_removed(through : UInt64) : Nil
+        return if @removed_entries.empty?
+        @removed_entries.reject! { |(rev, _)| rev <= through }
+      end
+
       def forget(registration : Schedule::Registration) : Nil
         @added.reject! { |entry| entry[0].same?(registration) }
+        @changed.reject! { |entry| entry[0].same?(registration) }
         @removed.reject! { |entry| entry[0].same?(registration) }
       end
 
@@ -582,7 +626,13 @@ module Garnet
     @stores = [] of Store?
     @resources = [] of ResourceSlot?
     @events = [] of EventSlot?
+    @relations = [] of RelationStore?
     @commands = [] of Proc(Nil)
+    # Lock-free multi-producer command buffer for structural writes from
+    # parallel queries, parallel DAG systems, and concurrent reader fibers.
+    @command_buffer = EntityCommandBuffer.new
+    @lock = FiberRWLock.new(reentrant: true)
+    @read_only_depth = Atomic(Int32).new(0)
     @updating = Set(Entity).new
     # Insertion-ordered; Set keeps root removal O(1) for large flat worlds.
     @roots = Set(Entity).new
@@ -616,7 +666,7 @@ module Garnet
     # The world's `TimeScale` resource (slow motion, freezes and hit-stop for
     # every system), adding one at the default scale if absent.
     def time_scale : TimeScale
-      resource(TimeScale) { TimeScale.new }
+      raw_resource?(TimeScale) || add_resource(TimeScale.new)
     end
 
     # The loop that `#run` hands control to. Host plugins install one.
@@ -631,13 +681,15 @@ module Garnet
     # Access declared by the running system, checked by queries and component
     # reads and writes. `nil` when the running system declared nothing.
     property access : Schedule::Access? = nil
-    # Whether systems of a parallel schedule batch are running (see `Schedule#parallel?`).
+    # Whether systems of a parallel schedule batch/DAG are running (see `Schedule#parallel?`).
     getter? running_concurrently = false
     @batch_revision : UInt64? = nil
-    # The world, declared access and change baseline of the system this
-    # thread is running in a parallel batch.
-    @[ThreadLocal]
-    @@system_context : Tuple(UInt64, Schedule::Access?, UInt64?)? = nil
+    # Fiber-keyed system context (`Fiber.current.object_id => {world_id, access, baseline, write_revision}`).
+    # Keying by Fiber rather than Thread ensures context stays accurate if a
+    # fiber migrates across OS threads in `Fiber::ExecutionContext::Parallel`.
+    @@fiber_contexts = Hash(UInt64, Tuple(UInt64, Schedule::Access?, UInt64?, UInt64)).new
+    @@fiber_context_guard = Atomic(Int32).new(0)
+    @@fiber_context_count = Atomic(Int32).new(0)
     # Revision stamped on every `Mut` write while a `#par_query` runs, or `nil`.
     @parallel_revision : UInt64? = nil
 
@@ -830,18 +882,20 @@ module Garnet
     end
 
     # Returns the resource of *type*, or `nil`.
+    #
+    # Inside a system that declared `reads:`/`writes:`, enforces read access on *type*.
     def resource?(type : T.class) : T? forall T
-      id = ComponentId(T).id
-      if slot = @resources[id]?
-        slot.as(ResourceBox(T)).value
-      end
+      check_access(T, false) if checks_access?
+      raw_resource?(type)
     end
 
     # Returns the resource of *type*, raising `Error` if absent.
+    #
+    # Inside a system that declared `reads:`/`writes:`, enforces read access on *type*.
     def resource(type : T.class) : T forall T
-      id = ComponentId(T).id
-      if slot = @resources[id]?
-        slot.as(ResourceBox(T)).value
+      check_access(T, false) if checks_access?
+      if value = raw_resource?(type)
+        value
       else
         raise Error.new("World has no #{T} resource")
       end
@@ -849,11 +903,35 @@ module Garnet
 
     # Returns the resource of *type*, storing the block's result first if absent.
     def resource(type : T.class, & : -> T) : T forall T
+      check_access(T, false) if checks_access?
+      if value = raw_resource?(type)
+        value
+      else
+        add_resource(yield)
+      end
+    end
+
+    # Returns the resource of *type* for mutation, enforcing write access inside
+    # systems that declare `reads:`/`writes:`. Raises `Error` if absent or
+    # called inside a read-only block.
+    def resource_mut(type : T.class) : T forall T
+      if in_read_only?
+        raise Error.new("World#resource_mut(#{T}) isn't allowed inside a read-only block")
+      end
+      check_access(T, true) if checks_access?
+      if value = raw_resource?(type)
+        value
+      else
+        raise Error.new("World has no #{T} resource")
+      end
+    end
+
+    # :nodoc:
+    # Unchecked internal resource lookup for engine plumbing (`Jobs`, `TimeScale`, `States`).
+    def raw_resource?(type : T.class) : T? forall T
       id = ComponentId(T).id
       if slot = @resources[id]?
         slot.as(ResourceBox(T)).value
-      else
-        add_resource(yield)
       end
     end
 
@@ -1019,6 +1097,7 @@ module Garnet
         through = {through, mark}.min
       end
       @events.each { |queue| queue.try &.prune(through) }
+      @stores.each { |store| store.try &.prune_removed(through) }
       @previous_frame_start = @frame_start
       @frame_start = @revision
       @state_machines.each &.apply(self)
@@ -1032,7 +1111,7 @@ module Garnet
     # Read and change it with `#state`. Scheduled systems can restrict
     # themselves with `in_state:`. Transitions apply at the start of a frame.
     def add_state(initial : T) : States(T) forall T
-      raise Error.new("World already has a #{T} state") if resource?(States(T))
+      raise Error.new("World already has a #{T} state") if raw_resource?(States(T))
       machine = States(T).new(initial, self)
       @state_machines << machine
       add_resource(machine)
@@ -1040,7 +1119,7 @@ module Garnet
 
     # Returns the state machine for the enum *type*.
     def state(type : T.class) : States(T) forall T
-      resource?(States(T)) || raise Error.new("World has no #{T} state. Call add_state first")
+      raw_resource?(States(T)) || raise Error.new("World has no #{T} state. Call add_state first")
     end
 
     # ---------------------------------------------------------------------
@@ -1224,6 +1303,7 @@ module Garnet
       current = store?(T)
       if current && current.index(slot) >= 0
         current.set(slot, component, next_revision)
+        current.changed(entity, component, self) if current.has_change_hooks?
       else
         insert_later(entity, slot, component)
       end
@@ -1294,6 +1374,16 @@ module Garnet
       track_registration(registration)
     end
 
+    # Calls *block* whenever an existing component of *type* is replaced or
+    # mutated via `World#set` or `Mut(T)` outside parallel batches.
+    # Close the registration to stop.
+    def on_change(type : T.class, &block : Entity, T ->) : Schedule::Registration forall T
+      store = store!(T)
+      registration = Schedule::Registration.new { |closed| store.forget(closed) }
+      store.on_change(registration, block)
+      track_registration(registration)
+    end
+
     # Calls *block* with the last value whenever a component of *type* is removed,
     # including when its entity is destroyed.
     def on_remove(type : T.class, &block : Entity, T ->) : Schedule::Registration forall T
@@ -1303,33 +1393,43 @@ module Garnet
       track_registration(registration)
     end
 
+    # Returns handles of entities from which *type* was removed since the
+    # running system last ran (or all buffered removals outside the schedule).
+    def removed(type : T.class) : Array(EntityHandle) forall T
+      check_access(T, false) if checks_access?
+      if store = store?(T)
+        store.removed_after(current_baseline)
+      else
+        [] of EntityHandle
+      end
+    end
+
     # Yields each entity holding every type in *types*, with those components.
     #
     # Wrap a type in `Mut` to receive a writable view: `query(Mut(Position), Velocity)`.
     # *has* requires extra types without reading them, *without* excludes
-    # entities holding any of its types, and *changed* keeps only entities whose
-    # listed components changed since the running system last ran (all of them
-    # outside the schedule). Disabled entities (see `Disabled`) are skipped
-    # unless *include_disabled* is true.
-    #
-    # ```
-    # world.query(Mut(Position), Velocity, without: {Frozen}) do |entity, position, velocity|
-    #   position.x += velocity.dx * seconds
-    # end
-    # ```
-    #
-    # Iteration visits the smallest matching store. Structural changes from the
-    # block defer until the outer mutation boundary closes.
-    def query(*types : *T, has : H = nil, without : X = nil, changed : C = nil, include_disabled : Bool = false, &) : Nil forall T, H, X, C
+    # entities holding any of its types, *any* requires at least one of its
+    # types to be present, *optional* yields `T?` for each listed type after
+    # *types*, *added* keeps only entities where the listed components were
+    # newly attached since the system last ran, and *changed* keeps only
+    # entities whose listed components changed since the running system last
+    # ran (all of them outside the schedule). Disabled entities (see `Disabled`)
+    # are skipped unless *include_disabled* is true.
+    def query(*types : *T, has : H = nil, without : X = nil, any : Y = nil, optional : O = nil, added : A = nil, changed : C = nil, include_disabled : Bool = false, &) : Nil forall T, H, X, Y, O, A, C
       {% begin %}
         %disabled = include_disabled ? nil : store?(DisabledInHierarchy)
         {% for type, index in T %}
           {% component = type.instance < ::Garnet::Mut ? type.instance.type_vars[0] : type.instance %}
+          {% if type.instance < ::Garnet::Mut %}
+            if in_read_only?
+              raise Error.new("World#query with Mut(#{{{component}}}) isn't allowed inside a read-only block")
+            end
+          {% end %}
           check_access({{component}}, {{type.instance < ::Garnet::Mut}}) if checks_access?
           %store{index} = store?({{component}})
           return unless %store{index}
         {% end %}
-        {% for type in H.type_vars + X.type_vars + C.type_vars %}
+        {% for type in H.type_vars + X.type_vars + Y.type_vars + O.type_vars + A.type_vars + C.type_vars %}
           check_access({{type.instance}}, false) if checks_access?
         {% end %}
         {% for type, index in H.type_vars %}
@@ -1338,6 +1438,19 @@ module Garnet
         {% end %}
         {% for type, index in X.type_vars %}
           %without{index} = store?({{type.instance}})
+        {% end %}
+        {% for type, index in Y.type_vars %}
+          %any{index} = store?({{type.instance}})
+        {% end %}
+        {% if Y.type_vars.size > 0 %}
+          return unless {% for type, index in Y.type_vars %}{% if index > 0 %} || {% end %}%any{index}{% end %}
+        {% end %}
+        {% for type, index in O.type_vars %}
+          %opt{index} = store?({{type.instance}})
+        {% end %}
+        {% for type, index in A.type_vars %}
+          %added{index} = store?({{type.instance}})
+          return unless %added{index}
         {% end %}
         {% for type, index in C.type_vars %}
           %changed{index} = store?({{type.instance}})
@@ -1366,15 +1479,30 @@ module Garnet
             {% for type, index in X.type_vars %}
               next if (%excluded = %without{index}) && %excluded.index(%slot) >= 0
             {% end %}
+            {% if Y.type_vars.size > 0 %}
+              %any_match = false
+              {% for type, index in Y.type_vars %}
+                %any_match = true if !%any_match && (%any_store = %any{index}) && %any_store.index(%slot) >= 0
+              {% end %}
+              next unless %any_match
+            {% end %}
             next if (%off = %disabled) && %off.index(%slot) >= 0
             if %baseline
+              {% for type, index in A.type_vars %}
+                %add_offset{index} = %added{index}.index(%slot)
+                next if %add_offset{index} < 0 || %added{index}.added_revision_at(%add_offset{index}) <= %baseline
+              {% end %}
               {% for type, index in C.type_vars %}
                 %change_offset{index} = %changed{index}.index(%slot)
                 next if %change_offset{index} < 0 || %changed{index}.revision_at(%change_offset{index}) <= %baseline
               {% end %}
+            else
+              {% for type, index in A.type_vars %}
+                next if %added{index}.index(%slot) < 0
+              {% end %}
             end
             %entity = @members.unsafe_fetch(%slot).not_nil!
-            yield %entity {% for type, index in T %}, {% if type.instance < ::Garnet::Mut %}{{type.instance}}.new(%store{index}, %offset{index}, self, %entity){% else %}%store{index}.value_at(%offset{index}){% end %}{% end %}
+            yield %entity {% for type, index in T %}, {% if type.instance < ::Garnet::Mut %}{{type.instance}}.new(%store{index}, %offset{index}, self, %entity){% else %}%store{index}.value_at(%offset{index}){% end %}{% end %}{% for type, index in O.type_vars %}, (%opt_store{index} = %opt{index}) ? %opt_store{index}.get?(%slot) : nil{% end %}
           end
         end
       {% end %}
@@ -1428,20 +1556,20 @@ module Garnet
     end
 
     # Returns the first match of `#query` as a tuple of entity and components, or `nil`.
-    def first?(*types : *T, has : H = nil, without : X = nil, changed : C = nil, include_disabled : Bool = false) forall T, H, X, C
-      query(*types, has: has, without: without, changed: changed, include_disabled: include_disabled) { |*match| return match }
+    def first?(*types : *T, has : H = nil, without : X = nil, any : Y = nil, optional : O = nil, added : A = nil, changed : C = nil, include_disabled : Bool = false) forall T, H, X, Y, O, A, C
+      query(*types, has: has, without: without, any: any, optional: optional, added: added, changed: changed, include_disabled: include_disabled) { |*match| return match }
       nil
     end
 
     # ---------------------------------------------------------------------
-    # Parallel queries
+    # Parallel queries & fiber-safe read concurrency
 
-    private STRUCTURAL_FIX = "Record the request in a component through Mut (or collect it per chunk) and apply it after par_query returns, or use World#query, which defers structural changes to its boundary."
+    private STRUCTURAL_FIX = "Use world.commands (EntityCommandBuffer) to queue structural mutations lock-free, record the request in a component through Mut, or use World#query."
 
     # Returns the job pool used by `#par_query` and engine subsystems: the
     # `Jobs` resource when one is installed, otherwise `Jobs.shared`.
     def jobs : Jobs
-      resource?(Jobs) || Jobs.shared
+      raw_resource?(Jobs) || Jobs.shared
     end
 
     # Installs *pool* as this world's job pool. See `JobsPlugin` to also
@@ -1453,6 +1581,63 @@ module Garnet
     # Reports whether a `#par_query` block is running.
     def in_par_query? : Bool
       !@parallel_revision.nil?
+    end
+
+    # Reports whether the world is currently in a shared read-only section
+    # (`#read_only` or `#parallel_read`).
+    def in_read_only? : Bool
+      @read_only_depth.get(:acquire) > 0
+    end
+
+    # Acquires the world's fiber-aware shared read lock (`Garnet::FiberRWLock`)
+    # for the duration of the block.
+    #
+    # Multiple fibers or threads (graphics extraction, physics queries, audio
+    # readers, AI perception, network snapshot capture) may enter `#read_only`
+    # simultaneously via a lock-free atomic fast path with zero contention.
+    # Mutations raise inside `#read_only`; queue structural work via `#commands`.
+    def read_only(&)
+      @lock.read do
+        @read_only_depth.add(1, :acquire_release)
+        begin
+          yield
+        ensure
+          @read_only_depth.sub(1, :acquire_release)
+        end
+      end
+    end
+
+    # Acquires the world's fiber-aware exclusive write lock for the duration of
+    # the block, synchronizing mutations with any external `#read_only` fibers
+    # without blocking OS threads.
+    def write_lock(&)
+      @lock.write { yield }
+    end
+
+    # Acquires the shared read lock once and runs a scoped `Garnet::FiberGroup`
+    # of concurrent read-only fibers (across `Fiber::ExecutionContext::Parallel`
+    # when `-Dpreview_mt -Dexecution_context` is enabled).
+    #
+    # Any commands queued to `world.commands` by reader fibers are automatically
+    # applied on the World thread once all reader fibers finish.
+    def parallel_read(*, parallel : Bool = true, & : FiberGroup -> Nil) : Nil
+      read_only do
+        FiberGroup.run(parallel: parallel) { |group| yield group }
+      end
+      flush_commands
+    end
+
+    # Returns the lock-free multi-producer command buffer (`EntityCommandBuffer`)
+    # for queueing structural writes from `par_query`, parallel schedule DAGs,
+    # and concurrent `parallel_read` fibers.
+    def commands : EntityCommandBuffer
+      @command_buffer
+    end
+
+    # Applies all structural commands queued into `#commands` (the lock-free
+    # `EntityCommandBuffer`) on the World thread and returns the count applied.
+    def flush_commands : Int32
+      @command_buffer.apply(self)
     end
 
     # Like `#query`, but splits the matching entities into chunks and runs the
@@ -1493,19 +1678,19 @@ module Garnet
     #
     # If the block raises, chunks that haven't started are skipped, writes
     # already made stay, and the first exception is re-raised here.
-    def par_query(*types, has = nil, without = nil, changed = nil, chunk_size : Int32? = nil, include_disabled : Bool = false, &)
+    def par_query(*types, has = nil, without = nil, added = nil, changed = nil, chunk_size : Int32? = nil, include_disabled : Bool = false, &)
       {% raise "World#par_query takes 1 to 8 component types and a block with one parameter per type after the entity, for example: world.par_query(Garnet::Mut(Position), Velocity) { |entity, position, velocity| ... }" %}
     end
 
     {% for arity in 1..8 %}
       # :ditto:
-      def par_query({% for i in 0...arity %}type{{i}} : T{{i}}.class, {% end %}*, has : H = nil, without : X = nil, changed : C = nil, chunk_size : Int32? = nil,
-                    include_disabled : Bool = false, &block : Entity{% for i in 0...arity %}, T{{i}}{% end %} -> Nil) : Nil forall {% for i in 0...arity %}T{{i}}, {% end %}H, X, C
-        run_par_query({ {% for i in 0...arity %}{% if i > 0 %}, {% end %}type{{i}}{% end %} }, has, without, changed, chunk_size, include_disabled, block)
+      def par_query({% for i in 0...arity %}type{{i}} : T{{i}}.class, {% end %}*, has : H = nil, without : X = nil, added : A = nil, changed : C = nil, chunk_size : Int32? = nil,
+                    include_disabled : Bool = false, &block : Entity{% for i in 0...arity %}, T{{i}}{% end %} -> Nil) : Nil forall {% for i in 0...arity %}T{{i}}, {% end %}H, X, A, C
+        run_par_query({ {% for i in 0...arity %}{% if i > 0 %}, {% end %}type{{i}}{% end %} }, has, without, added, changed, chunk_size, include_disabled, block)
       end
     {% end %}
 
-    private def run_par_query(types : T, has : H, without : X, changed : C, chunk_size : Int32?, include_disabled : Bool, block : B) : Nil forall T, H, X, C, B
+    private def run_par_query(types : T, has : H, without : X, added : A, changed : C, chunk_size : Int32?, include_disabled : Bool, block : B) : Nil forall T, H, X, A, C, B
       {% begin %}
         if @parallel_revision
           raise Error.new("World#par_query can't run inside another par_query block. Merge the work into one par_query, or run the second one after the first returns.")
@@ -1518,11 +1703,16 @@ module Garnet
         end
         {% for type, index in T.type_vars %}
           {% component = type.instance < ::Garnet::Mut ? type.instance.type_vars[0] : type.instance %}
+          {% if type.instance < ::Garnet::Mut %}
+            if in_read_only?
+              raise Error.new("World#par_query with Mut(#{{{component}}}) isn't allowed inside a read-only block")
+            end
+          {% end %}
           check_access({{component}}, {{type.instance < ::Garnet::Mut}}) if checks_access?
           %store{index} = store?({{component}})
           return unless %store{index}
         {% end %}
-        {% for type in H.type_vars + X.type_vars + C.type_vars %}
+        {% for type in H.type_vars + X.type_vars + A.type_vars + C.type_vars %}
           check_access({{type.instance}}, false) if checks_access?
         {% end %}
         {% for type, index in H.type_vars %}
@@ -1531,6 +1721,10 @@ module Garnet
         {% end %}
         {% for type, index in X.type_vars %}
           %without{index} = store?({{type.instance}})
+        {% end %}
+        {% for type, index in A.type_vars %}
+          %added{index} = store?({{type.instance}})
+          return unless %added{index}
         {% end %}
         {% for type, index in C.type_vars %}
           %changed{index} = store?({{type.instance}})
@@ -1569,9 +1763,17 @@ module Garnet
               {% end %}
               next if (%off = %disabled) && %off.index(%slot) >= 0
               if %baseline
+                {% for type, index in A.type_vars %}
+                  %add_offset{index} = %added{index}.index(%slot)
+                  next if %add_offset{index} < 0 || %added{index}.added_revision_at(%add_offset{index}) <= %baseline
+                {% end %}
                 {% for type, index in C.type_vars %}
                   %change_offset{index} = %changed{index}.index(%slot)
                   next if %change_offset{index} < 0 || %changed{index}.revision_at(%change_offset{index}) <= %baseline
+                {% end %}
+              else
+                {% for type, index in A.type_vars %}
+                  next if %added{index}.index(%slot) < 0
                 {% end %}
               end
               %entity = %members.unsafe_fetch(%slot).not_nil!
@@ -1581,6 +1783,7 @@ module Garnet
         ensure
           @parallel_revision = nil
         end
+        flush_commands unless in_read_only?
       {% end %}
     end
 
@@ -1597,42 +1800,110 @@ module Garnet
     # Builds the *fix* message only when raising, so hot callers such as
     # `#set` don't allocate an interpolated string on every call.
     private def check_serial(action : String, & : -> String) : Nil
+      if in_read_only?
+        raise Error.new("#{action} isn't allowed inside a read-only block. Use world.commands to queue structural mutations lock-free.")
+      end
       if @parallel_revision
         raise Error.new("#{action} isn't allowed inside a World#par_query block, which runs on several threads at once. #{yield}")
       end
       if @running_concurrently
         raise Error.new("#{action} isn't allowed in a system of a parallel schedule batch, which runs on several threads " \
-                        "at once. Write through Mut, and make structural changes, set components or emit events in a " \
-                        "system without reads:/writes: declarations, which always runs alone.")
+                        "at once. Write through Mut, queue structural changes via world.commands, or run in a " \
+                        "system without reads:/writes: declarations.")
       end
     end
 
     # Runs *systems* (each with its declared access, change baseline and
     # body) at once on `#jobs` workers, as `Schedule` does for a batch of
-    # systems whose declared access doesn't conflict. Inside, queries and
-    # `Mut` writes work; structural changes, `#set` and `#emit` raise. All
+    # systems whose declared access doesn't conflict. Inside, queries, `Mut`
+    # writes, and `world.commands` work; direct structural changes raise. All
     # writes share one revision. Returns the revision after the batch.
     def run_concurrently(systems : Array(Tuple(Schedule::Access, UInt64?, Proc(Nil)))) : UInt64
       raise Error.new("Systems can't run concurrently while a query iterates") if @depth > 0 || @running_concurrently
-      @batch_revision = next_revision
+      batch_rev = next_revision
+      @batch_revision = batch_rev
       @running_concurrently = true
       begin
         jobs.parallel_for(systems.size, chunk_size: 1) do |range, _chunk|
           range.each do |index|
             access, baseline, body = systems[index]
-            @@system_context = {@id, access, baseline}
-            begin
-              body.call
-            ensure
-              @@system_context = nil
-            end
+            with_fiber_context(access, baseline, batch_rev) { body.call }
           end
         end
       ensure
         @running_concurrently = false
         @batch_revision = nil
       end
+      flush_commands
       @revision
+    end
+
+    # Executes a conflict-aware dependency DAG of systems concurrently on
+    # `#jobs` using lock-free atomic dependency counters (`Jobs#run_dag`).
+    #
+    # Each DAG depth level receives a distinct monotonic revision so `changed:`
+    # filters work identically across both intra-frame and cross-frame edges.
+    # Returns the assigned revision for each system index.
+    def run_dag_systems(
+      systems : Array(Tuple(Schedule::Access, UInt64?, Proc(Nil))),
+      successors : Array(Array(Int32)),
+      in_degrees : Array(Int32),
+      depths : Array(Int32),
+    ) : Array(UInt64)
+      raise Error.new("Systems can't run concurrently while a query iterates") if @depth > 0 || @running_concurrently
+      return [] of UInt64 if systems.empty?
+      max_depth = depths.max? || 0
+      base_rev = @revision + 1_u64
+      @revision += (max_depth + 1).to_u64
+      revisions = Array(UInt64).new(systems.size) { |i| base_rev + depths[i].to_u64 }
+      @batch_revision = base_rev
+      @running_concurrently = true
+      begin
+        jobs.run_dag(systems.size, successors, in_degrees) do |index|
+          access, baseline, body = systems[index]
+          with_fiber_context(access, baseline, revisions[index]) { body.call }
+        end
+      ensure
+        @running_concurrently = false
+        @batch_revision = nil
+      end
+      flush_commands
+      revisions
+    end
+
+    private def with_fiber_context(access : Schedule::Access?, baseline : UInt64?, write_rev : UInt64, &) : Nil
+      fid = Fiber.current.object_id
+      lock_fiber_contexts do
+        @@fiber_contexts[fid] = {@id, access, baseline, write_rev}
+        @@fiber_context_count.add(1, :release)
+      end
+      begin
+        yield
+      ensure
+        lock_fiber_contexts do
+          @@fiber_contexts.delete(fid)
+          @@fiber_context_count.sub(1, :release)
+        end
+      end
+    end
+
+    private def fiber_context? : Tuple(UInt64, Schedule::Access?, UInt64?, UInt64)?
+      return if @@fiber_context_count.get(:acquire) == 0
+      fid = Fiber.current.object_id
+      lock_fiber_contexts { @@fiber_contexts[fid]? }
+    end
+
+    private def lock_fiber_contexts(&)
+      until @@fiber_context_guard.swap(1, :acquire) == 0
+        while @@fiber_context_guard.get(:relaxed) != 0
+          Intrinsics.pause
+        end
+      end
+      begin
+        yield
+      ensure
+        @@fiber_context_guard.set(0, :release)
+      end
     end
 
     # Whether the running system declared its access (see `Schedule::Access`).
@@ -1640,10 +1911,10 @@ module Garnet
       !current_access.nil?
     end
 
-    # The declared access of the running system: this thread's in a
-    # parallel batch, else the one `Schedule` set.
+    # The declared access of the running system: this fiber's in a
+    # parallel batch/DAG, else the one `Schedule` set.
     private def current_access : Schedule::Access?
-      if @running_concurrently && (context = @@system_context) && context[0] == @id
+      if @running_concurrently && (context = fiber_context?) && context[0] == @id
         context[1]
       else
         @access
@@ -1653,7 +1924,7 @@ module Garnet
     # :nodoc:
     # The change baseline of the running system (see `#current_access`).
     def current_baseline : UInt64?
-      if @running_concurrently && (context = @@system_context) && context[0] == @id
+      if @running_concurrently && (context = fiber_context?) && context[0] == @id
         context[2]
       else
         @change_baseline
@@ -1688,9 +1959,10 @@ module Garnet
         raise Error.new("World#query (and each_entity, find?, first?) isn't allowed inside a World#par_query block, which runs on " \
                         "several threads at once. Run that query before or after par_query, or list the components in the par_query itself.")
       end
-      # Systems of a parallel batch can't make structural changes, so
-      # their queries need no deferral (and must not share the counters).
-      return yield if @running_concurrently
+      # Systems of a parallel batch/DAG or concurrent read-only fibers can't
+      # make direct structural changes, so their queries need no deferral (and
+      # must not share the counters).
+      return yield if @running_concurrently || in_read_only?
       start = @commands.size
       @depth += 1
       completed = false
@@ -1751,7 +2023,7 @@ module Garnet
     end
 
     private def iterate(&) : Nil
-      return boundary { yield } if @running_concurrently
+      return boundary { yield } if @running_concurrently || in_read_only?
       @iterating += 1
       begin
         boundary { yield }
@@ -1762,6 +2034,9 @@ module Garnet
 
     # :nodoc:
     def mark_changed : UInt64
+      if @running_concurrently && (context = fiber_context?) && context[0] == @id
+        return context[3]
+      end
       @parallel_revision || @batch_revision || next_revision
     end
 
@@ -1842,7 +2117,9 @@ module Garnet
         entity = pending.pop
         pending.concat(entity.children)
         slot = entity.handle.slot
+        handle = entity.handle
         @stores.each { |store| store.try &.remove(slot, entity, self) }
+        @relations.each { |rel| rel.try &.remove_entity(slot, handle) }
         @members[slot] = nil
         @generations[slot] += 1
         @free << slot

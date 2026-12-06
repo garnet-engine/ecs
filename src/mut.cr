@@ -26,7 +26,9 @@ module Garnet
     # Replaces the component value and marks it changed.
     def value=(replacement : T) : T
       if cell = @cell
-        cell.replace_at(@offset, replacement, @world.not_nil!.mark_changed)
+        world = @world.not_nil!
+        cell.replace_at(@offset, replacement, world.mark_changed)
+        notify_changed(cell, world)
       else
         @entity << replacement
       end
@@ -38,8 +40,10 @@ module Garnet
     # marks the value changed. Detached builders work on a copy written back.
     def __in_place(& : Pointer(T) -> R) : R forall R
       if cell = @cell
+        world = @world.not_nil!
         result = yield cell.pointer_at(@offset)
-        cell.touch(@offset, @world.not_nil!.mark_changed)
+        cell.touch(@offset, world.mark_changed)
+        notify_changed(cell, world)
         result
       else
         copy = value
@@ -69,11 +73,19 @@ module Garnet
     # marks the value changed once.
     def set(**fields) : Nil
       if cell = @cell
+        world = @world.not_nil!
         cell.pointer_at(@offset).value.__garnet_assign(**fields)
-        cell.touch(@offset, @world.not_nil!.mark_changed)
+        cell.touch(@offset, world.mark_changed)
+        notify_changed(cell, world)
       else
         self.value = value.copy_with(**fields)
       end
+    end
+
+    private def notify_changed(cell : World::ComponentStore(T), world : World) : Nil
+      return unless cell.has_change_hooks?
+      return if world.running_concurrently? || world.in_par_query?
+      cell.changed(@entity, cell.value_at(@offset), world)
     end
 
     def ==(other : T) : Bool
@@ -94,9 +106,11 @@ module Garnet
       {% if call.name.ends_with?("=") && call.args.size == 1 && !%w(== != === <= >= =~).includes?(call.name.stringify) %}
         %argument = {{call.args[0]}}
         if %cell = @cell
+          %world = @world.not_nil!
           # Assign the one field in place: no copy of the whole component.
           %cell.pointer_at(@offset).value.__garnet_assign({{call.name[0..-2].id}}: %argument)
-          %cell.touch(@offset, @world.not_nil!.mark_changed)
+          %cell.touch(@offset, %world.mark_changed)
+          notify_changed(%cell, %world)
         else
           %copy = value
           %copy.__garnet_assign({{call.name[0..-2].id}}: %argument)
