@@ -146,7 +146,7 @@ module Garnet
     # parallel batch ran it there. Together they place the system on a
     # timeline.
     record SystemTiming, name : String?, phase : Phase, duration : Time::Span, runs : Int32,
-      started : Time::Span = Time::Span.zero, lane : Int32 = 0
+      started : Time::Span = Time::Span.zero, lane : Int32 = 0, allocated_bytes : Int64 = 0_i64
 
     private class Entry
       getter order : Int32
@@ -166,6 +166,7 @@ module Garnet
       property frame_runs = 0
       property frame_started = Time::Span.zero
       property frame_lane = 0
+      property frame_allocated_bytes = 0_i64
 
       def initialize(@phase, @order, @run, @registration, @run_if, @access, @sets, @before, @after, @serial, @delta)
       end
@@ -173,7 +174,7 @@ module Garnet
       # Records one profiled run that began *started* into the frame, took
       # *duration* and ran on *lane*. The frame keeps its first run's start
       # and lane.
-      def note_run(started : Time::Span, duration : Time::Span, lane : Int32) : Nil
+      def note_run(started : Time::Span, duration : Time::Span, lane : Int32, allocated_bytes : Int64 = 0_i64) : Nil
         if @frame_runs == 0
           @frame_started = started
           @frame_lane = lane
@@ -181,6 +182,7 @@ module Garnet
         @last_duration = duration
         @frame_duration += duration
         @frame_runs += 1
+        @frame_allocated_bytes += allocated_bytes
       end
 
       # Whether this system receives the scaled frame delta.
@@ -453,7 +455,7 @@ module Garnet
         resolved(phase).each do |entry|
           next if entry.frame_runs == 0
           yield SystemTiming.new(entry.registration.name, phase, entry.frame_duration, entry.frame_runs,
-            entry.frame_started, entry.frame_lane)
+            entry.frame_started, entry.frame_lane, entry.frame_allocated_bytes)
         end
       end
     end
@@ -551,6 +553,7 @@ module Garnet
         entries.each do |entry|
           entry.frame_duration = Time::Span.zero
           entry.frame_runs = 0
+          entry.frame_allocated_bytes = 0_i64
         end
       end
     end
@@ -691,8 +694,10 @@ module Garnet
       begin
         if profiling?
           started = Time.instant
+          alloc_before = GC.stats.total_bytes.to_i64
           entry.run.call(@world, seconds)
-          note_run(entry, started, 0)
+          alloc_delta = (GC.stats.total_bytes.to_i64 - alloc_before).clamp(0_i64, Int64::MAX)
+          note_run(entry, started, 0, alloc_delta)
         else
           entry.run.call(@world, seconds)
         end
@@ -703,9 +708,9 @@ module Garnet
       end
     end
 
-    private def note_run(entry : Entry, started : Time::Instant, lane : Int32) : Nil
+    private def note_run(entry : Entry, started : Time::Instant, lane : Int32, allocated_bytes : Int64 = 0_i64) : Nil
       origin = @frame_started || started
-      entry.note_run(started - origin, Time.instant - started, lane)
+      entry.note_run(started - origin, Time.instant - started, lane, allocated_bytes)
     end
 
     # The timeline lane of the thread running a parallel batch's system: 0
