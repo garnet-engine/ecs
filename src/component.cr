@@ -40,7 +40,7 @@ abstract struct Garnet::Component
     end
 
     def install(world : ::Garnet::World, entity : ::Garnet::Entity)
-      world.set(entity, self)
+      world.set(entity, self, file: nil, line: nil)
     end
 
     # Returns a copy with the named fields replaced. Numbers convert to the

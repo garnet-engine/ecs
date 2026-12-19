@@ -1292,10 +1292,23 @@ module Garnet
       store?(type).try &.revision?(entity.handle.slot)
     end
 
+    # Opt-in debugging only. Observe the supplied value, never query the
+    # world from this callback. In a DAG it executes on the writing worker.
+    record WriteProbe, entity : Entity, type : String, capture : Proc(Component, Schedule::Site?, String?, Int32?, Nil)
+    property write_probe : WriteProbe?
+
+    # :nodoc:
+    def trace_write(entity : Entity, value : T, file : String? = nil, line : Int32? = nil) : Nil forall T
+      probe = @write_probe || return
+      return unless entity.same?(probe.entity) && probe.type == T.name
+      site = current_access.try(&.site) || schedule.current_site
+      probe.capture.call(value, site, file, line)
+    end
+
     # Sets *component* on *entity*, replacing a present value of its concrete type.
     #
     # Replacements are visible immediately. Inserting a new type defers during a query.
-    def set(entity : Entity, component : T) : Nil forall T
+    def set(entity : Entity, component : T, *, file : String? = __FILE__, line : Int32? = __LINE__) : Nil forall T
       check_serial("World#set and Entity#<<") { "Add Mut(#{T}) to the par_query types and assign through it." }
       check_access(T, true) if checks_access?
       check_member(entity)
@@ -1303,6 +1316,7 @@ module Garnet
       current = store?(T)
       if current && current.index(slot) >= 0
         current.set(slot, component, next_revision)
+        trace_write(entity, component, file, line) if @write_probe
         current.changed(entity, component, self) if current.has_change_hooks?
       else
         insert_later(entity, slot, component)

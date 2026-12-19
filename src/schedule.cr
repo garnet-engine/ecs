@@ -80,6 +80,7 @@ module Garnet
     # non-conflicting systems concurrently; undeclared systems conflict with
     # everything, so they will always run alone.
     struct Access
+      property site : Site?
       # Reports whether the system declared its access.
       getter? declared : Bool
       # Names of types the system only reads.
@@ -216,6 +217,14 @@ module Garnet
     # (`Jobs.new(0)`), systems run one at a time as usual.
     property? parallel = false
 
+    # The registration site is available even without debug symbols.
+    record Site, name : String, phase : Phase, file : String, line : Int32
+
+    # Sample on the owner thread around a serial system or a complete DAG.
+    # A nil site denotes a group, never a guess about which worker wrote.
+    property boundary_probe : Proc(Site?, Bool, Nil)?
+    getter current_site : Site?
+
     # Debug only. While attached, execute systems serially so observers can
     # safely compare live values outside access declarations. The last flag
     # is true before the system and false after it returns.
@@ -279,7 +288,7 @@ module Garnet
     def add(phase_name : String, order : Int32 = 0, *, name : String? = nil, run_if : Proc(World, Bool)? = nil, in_state : S = nil,
             reads : R = nil, writes : W = nil, in_set : (String | Enumerable(String))? = nil,
             before : (String | Enumerable(String))? = nil, after : (String | Enumerable(String))? = nil,
-            delta : Delta? = nil, &block : World, Float32 ->) : Registration forall S, R, W
+            delta : Delta? = nil, file : String = __FILE__, line : Int32 = __LINE__, &block : World, Float32 ->) : Registration forall S, R, W
       entries = @custom_phases[phase_name]? || raise World::Error.new("Unknown custom phase #{phase_name.inspect}. Call schedule.define_phase(#{phase_name.inspect}) first")
       access = Schedule.access(name, reads, writes)
       condition = run_if
@@ -298,6 +307,7 @@ module Garnet
         @custom_resolved.delete(phase_name)
       end
       @serial += 1
+      access.site = Site.new(name || "system #{@serial}", Phase::Update, file, line)
       entry = Entry.new(Phase::Update, order, block, registration, condition, access, Schedule.names(in_set),
         Schedule.names(before), Schedule.names(after), @serial, delta)
       index = entries.index { |existing| existing.order > entry.order } || entries.size
@@ -338,7 +348,7 @@ module Garnet
     def add(phase : Phase, order : Int32 = 0, *, name : String? = nil, run_if : Proc(World, Bool)? = nil, in_state : S = nil,
             reads : R = nil, writes : W = nil, in_set : (String | Enumerable(String))? = nil,
             before : (String | Enumerable(String))? = nil, after : (String | Enumerable(String))? = nil,
-            delta : Delta? = nil, &block : World, Float32 ->) : Registration forall S, R, W
+            delta : Delta? = nil, file : String = __FILE__, line : Int32 = __LINE__, &block : World, Float32 ->) : Registration forall S, R, W
       if delta && (phase.startup? || phase.fixed_update?)
         raise ArgumentError.new("delta: applies to frame phases, not #{phase}")
       end
@@ -364,6 +374,7 @@ module Garnet
         @pending.reject! { |entry| entry.registration.same?(closed) }
       end
       @serial += 1
+      access.site = Site.new(name || "system #{@serial}", phase, file, line)
       entry = Entry.new(phase, order, block, registration, condition, access, Schedule.names(in_set),
         Schedule.names(before), Schedule.names(after), @serial, delta)
       if @advancing
@@ -650,7 +661,9 @@ module Garnet
         end
         {entry.access, entry.last_tick || 0_u64, body}
       end
+      @boundary_probe.try &.call(nil, true)
       revisions = @world.run_dag_systems(bodies, successors, in_degrees, depths)
+      @boundary_probe.try &.call(nil, false)
       segment.each_with_index { |entry, index| entry.last_tick = revisions[index] }
     end
 
@@ -694,6 +707,8 @@ module Garnet
 
     # Runs one system on this thread, as the serial dispatch does.
     private def run_entry(entry : Entry, seconds : Float32) : Nil
+      @current_site = entry.access.site
+      @boundary_probe.try &.call(@current_site, true)
       probe = @system_probe
       name = probe ? (entry.registration.name || "system ##{entry.serial}") : ""
       probe.call(name, entry.phase, true) if probe
@@ -715,6 +730,9 @@ module Garnet
         entry.last_tick = @world.revision
       end
       probe.call(name, entry.phase, false) if probe
+      @boundary_probe.try &.call(@current_site, false)
+    ensure
+      @current_site = nil
     end
 
     private def note_run(entry : Entry, started : Time::Instant, lane : Int32, allocated_bytes : Int64 = 0_i64) : Nil
