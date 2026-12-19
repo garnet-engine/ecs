@@ -112,3 +112,40 @@ describe "parallel schedule batches" do
     world.count(P::Position).should eq(2)
   end
 end
+
+describe "live write probes" do
+  it "retains parallel execution and reports intermediate values and source locations" do
+    world = P.world
+    hero = world.spawn(P::Position.new)
+    meeting = P::Meeting.new
+    concurrent = world.jobs.parallel?
+    writes = [] of Tuple(Float64, String?, String?, Int32?)
+    probe = ->(value : Garnet::Component, site : Garnet::Schedule::Site?, file : String?, line : Int32?) {
+      site.try(&.file).should eq(__FILE__)
+      writes << {value.as(P::Position).x, site.try(&.name), file, line}
+      nil
+    }
+    world.write_probe = Garnet::World::WriteProbe.new(hero, P::Position.name, probe)
+    world.schedule.boundary_probe = ->(_site : Garnet::Schedule::Site?, _start : Bool) { nil }
+    world.schedule.add(:update, name: "move", writes: {P::Position}) do |_, _|
+      raise "worker serialized" if concurrent && !meeting.arrive(2)
+      world.query(Garnet::Mut(P::Position)) do |_, position|
+        position.set(x: 1.0)
+        position.set(x: 0.0)
+      end
+    end
+    world.schedule.add(:update, name: "heat", writes: {P::Heat}) do |_, _|
+      raise "worker serialized" if concurrent && !meeting.arrive(2)
+    end
+    world.schedule.run(:update)
+    writes.map(&.[0]).should eq([1.0, 0.0])
+    writes.first[1].should eq("move")
+    writes.first[2].should eq(__FILE__)
+    writes.first[3].should_not eq(writes.last[3])
+    world.write_probe = nil
+    hero.mut(P::Position).x = 4.0
+    writes.size.should eq(2)
+  ensure
+    world.try &.close
+  end
+end

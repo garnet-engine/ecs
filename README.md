@@ -736,3 +736,12 @@ the system name, phase and a boolean (true before dispatch, false after
 success). The callback runs outside system access restrictions. Attaching
 it serializes dispatch for inspection. Set it to nil to resume normal
 scheduling. Deferred commands flushed after the phase are outside the pair.
+
+For field-level diagnostics, `World#write_probe` observes replacement
+and mutation values for one entity and component type. Writes through
+`Mut#set` include the source location. A schedule site
+identifies the registering file and line. The callback can run on a worker.
+Read the supplied value only and synchronize shared state. For owner-thread
+snapshots, `Schedule#boundary_probe` brackets a system or a complete parallel
+group (nil site). Neither hook changes parallel scheduling. Clear both
+when detaching. Structural edits may be visible only at a later boundary.

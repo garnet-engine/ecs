@@ -71,18 +71,19 @@ module Garnet
 
     # Replaces the named fields in place, like `Component#copy_with`, and
     # marks the value changed once.
-    def set(**fields) : Nil
+    def set(*, __source_file : String = __FILE__, __source_line : Int32 = __LINE__, **fields) : Nil
       if cell = @cell
         world = @world.not_nil!
         cell.pointer_at(@offset).value.__garnet_assign(**fields)
         cell.touch(@offset, world.mark_changed)
-        notify_changed(cell, world)
+        notify_changed(cell, world, __source_file, __source_line)
       else
         self.value = value.copy_with(**fields)
       end
     end
 
-    private def notify_changed(cell : World::ComponentStore(T), world : World) : Nil
+    private def notify_changed(cell : World::ComponentStore(T), world : World, file : String? = nil, line : Int32? = nil) : Nil
+      world.trace_write(@entity, cell.value_at(@offset), file, line) if world.write_probe
       return unless cell.has_change_hooks?
       return if world.running_concurrently? || world.in_par_query?
       cell.changed(@entity, cell.value_at(@offset), world)
