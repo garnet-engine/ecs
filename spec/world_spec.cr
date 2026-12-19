@@ -219,3 +219,22 @@ it "runs adopted and managed node updates through the World schedule" do
   world.schedule.advance(0_f32)
   order.should eq([:child_action, :child_system, :parent, :parent])
 end
+
+describe Garnet::Schedule do
+  it "brackets only executed systems and releases the debugger without changing parallel settings" do
+    schedule = Garnet::World.new.schedule
+    calls = [] of String
+    schedule.parallel = true
+    schedule.add(:update, name: "move") { |_, _| calls << "run" }
+    schedule.add(:update, name: "skip", run_if: ->(_world : Garnet::World) { false }) { |_, _| calls << "skip" }
+    schedule.system_probe = ->(name : String, phase : Garnet::Schedule::Phase, before : Bool) {
+      calls << "#{name}/#{phase}/#{before}" unless name == "garnet.entity_updates"
+      nil
+    }
+    schedule.run(:update)
+    schedule.system_probe = nil
+    schedule.run(:update)
+    calls.should eq(["move/Update/true", "run", "move/Update/false", "run"])
+    schedule.parallel?.should be_true
+  end
+end

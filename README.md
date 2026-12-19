@@ -730,3 +730,9 @@ Use `par_query` for per-entity work of roughly 100+ floating-point operations
 work over more than about 8k entities. For trivial updates of a few thousand
 entities, such as `position += velocity`, `query` is as fast or faster. See
 `docs/threading.md` for measurements.
+
+For a live debugger, set `schedule.system_probe` to a callback accepting
+the system name, phase and a boolean (true before dispatch, false after
+success). The callback runs outside system access restrictions. Attaching
+it serializes dispatch for inspection. Set it to nil to resume normal
+scheduling. Deferred commands flushed after the phase are outside the pair.

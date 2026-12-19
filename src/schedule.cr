@@ -215,6 +215,11 @@ module Garnet
     # all their writes share one revision. Without worker threads
     # (`Jobs.new(0)`), systems run one at a time as usual.
     property? parallel = false
+
+    # Debug only. While attached, execute systems serially so observers can
+    # safely compare live values outside access declarations. The last flag
+    # is true before the system and false after it returns.
+    property system_probe : Proc(String, Phase, Bool, Nil)?
     # Returns the number of completed `#advance` calls.
     getter frame_count = 0_u64
     # When the latest `#advance` began, while `#profiling?` is on.
@@ -594,7 +599,7 @@ module Garnet
     end
 
     private def dispatch_entries(entries : Array(Entry), seconds : Float32, scaled : Float32) : Nil
-      if parallel? && @world.jobs.parallel?
+      if !@system_probe && parallel? && @world.jobs.parallel?
         dispatch_dag(entries, seconds, scaled)
       else
         # Systems run outside any boundary: their structural changes apply
@@ -689,6 +694,9 @@ module Garnet
 
     # Runs one system on this thread, as the serial dispatch does.
     private def run_entry(entry : Entry, seconds : Float32) : Nil
+      probe = @system_probe
+      name = probe ? (entry.registration.name || "system ##{entry.serial}") : ""
+      probe.call(name, entry.phase, true) if probe
       @world.change_baseline = entry.last_tick || 0_u64
       @world.access = entry.access if entry.access.declared?
       begin
@@ -706,6 +714,7 @@ module Garnet
         @world.change_baseline = nil
         entry.last_tick = @world.revision
       end
+      probe.call(name, entry.phase, false) if probe
     end
 
     private def note_run(entry : Entry, started : Time::Instant, lane : Int32, allocated_bytes : Int64 = 0_i64) : Nil
