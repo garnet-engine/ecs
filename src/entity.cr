@@ -28,7 +28,7 @@ class Garnet::Entity
   # Returns the parent recorded by the owning world, when present.
   getter parent : Entity?
   @handle : EntityHandle?
-  @components : Hash(String, Component)?
+  @components : Array({Int32, Component})?
   @children = [] of Entity
   @actions = [] of Action
   @systems = PriorityQueue(System).new
@@ -75,7 +75,16 @@ class Garnet::Entity
     if owner = @world
       component.install(owner, self)
     else
-      (@components ||= {} of String => Component)[component.class.name] = component
+      tid = component.class.crystal_type_id
+      list = @components ||= Array({Int32, Component}).new(4)
+      list.each_with_index do |(id, _), idx|
+        if id == tid
+          list[idx] = {tid, component}
+          return component
+        end
+      end
+      list << {tid, component}
+      component
     end
   end
 
@@ -88,8 +97,12 @@ class Garnet::Entity
   def []?(type : T.class) : T? forall T
     if owner = @world
       owner.get?(self, type)
-    else
-      @components.try(&.[type.name]?).as(T?)
+    elsif list = @components
+      tid = type.crystal_type_id
+      list.each do |(id, comp)|
+        return comp.as(T) if id == tid
+      end
+      nil
     end
   end
 
@@ -106,9 +119,17 @@ class Garnet::Entity
   def mut?(type : T.class) : Mut(T)? forall T
     if owner = @world
       owner.mut?(self, type)
-    elsif @components.try(&.has_key?(type.name))
+    elsif has_detached_component?(type)
       Mut(T).new(nil, -1, nil, self)
     end
+  end
+
+  private def has_detached_component?(type : T.class) : Bool forall T
+    if list = @components
+      tid = type.crystal_type_id
+      list.each { |(id, _)| return true if id == tid }
+    end
+    false
   end
 
   # Returns a handle to store in other components; see `EntityHandle#resolve?`.
@@ -132,7 +153,7 @@ class Garnet::Entity
     {% begin %}
       {% for type in T %}
         {% component = type.instance < ::Garnet::Mut ? type.instance.type_vars[0] : type.instance %}
-        return false unless @components.try(&.has_key?({{component}}.name))
+        return false unless has_detached_component?({{component}})
       {% end %}
       yield {% for type, index in T %}{% if index > 0 %}, {% end %}{% if type.instance < ::Garnet::Mut %}{{type.instance}}.new(nil, -1, nil, self){% else %}self[{{type.instance}}]{% end %}{% end %}
     {% end %}
@@ -159,8 +180,13 @@ class Garnet::Entity
   def delete(type : T.class) forall T
     if owner = @world
       owner.remove(self, type)
-    else
-      @components.try &.delete(type.name)
+    elsif list = @components
+      tid = type.crystal_type_id
+      if idx = list.index { |(id, _)| id == tid }
+        removed = list.delete_at(idx)[1]
+        @components = nil if list.empty?
+        removed
+      end
     end
   end
 
@@ -312,8 +338,11 @@ class Garnet::Entity
 
   # :nodoc:
   protected def attach_to_world(@world : World, @handle : EntityHandle, @parent : Entity?, @id : UInt64)
-    @components.try &.each_value { |component| component.install(@world.not_nil!, self) }
-    @components = nil
+    if list = @components
+      @components = nil
+      owner = @world.not_nil!
+      list.each { |(_, component)| component.install(owner, self) }
+    end
   end
 
   # :nodoc:
