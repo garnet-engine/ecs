@@ -100,7 +100,7 @@ class Garnet::Entity
     elsif list = @components
       tid = type.crystal_type_id
       list.each do |(id, comp)|
-        return comp.as(T) if id == tid
+        return comp.as?(T) if id == tid
       end
       nil
     end
